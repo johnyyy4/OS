@@ -10,12 +10,13 @@
 
     "modules-left": ["custom/cat", "hyprland/workspaces"],
     "modules-center": ["clock"],
-    "modules-right": ["tray", "pulseaudio", "network", "battery"],
+    "modules-right": ["tray", "pulseaudio", "network", "battery", "custom/settings", "custom/power"],
 
     "custom/cat": {
         "format": "=^.^=",
-        "tooltip-format": "felineOS: open apps",
-        "on-click": "fuzzel"
+        "tooltip-format": "Click: apps\nRight-click: settings",
+        "on-click": "fuzzel",
+        "on-click-right": "felineos-settings"
     },
     "hyprland/workspaces": {
         "format": "{id}",
@@ -31,13 +32,18 @@
         "format": "{icon} {volume}%",
         "format-muted": "󰝟 muted",
         "format-icons": { "default": ["󰕿", "󰖀", "󰕾"] },
-        "on-click": "pavucontrol"
+        "on-click": "pavucontrol",
+        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
     },
     "network": {
         "format-wifi": "󰖩 {essid}",
         "format-ethernet": "󰈀 wired",
         "format-disconnected": "󰖪 offline",
-        "tooltip-format": "{ifname}: {ipaddr}"
+        "format-disabled": "󰖪 off",
+        "tooltip-format": "{ifname}: {ipaddr}\nClick: Wi-Fi networks\nRight-click: advanced settings",
+        "tooltip-format-disconnected": "Not connected\nClick: Wi-Fi networks",
+        "on-click": "felineos-wifi",
+        "on-click-right": "nm-connection-editor"
     },
     "battery": {
         "format": "{icon} {capacity}%",
@@ -45,5 +51,15 @@
         "format-icons": ["󰁺", "󰁼", "󰁾", "󰂀", "󰁹"],
         "states": { "warning": 25, "critical": 10 }
     },
-    "tray": { "spacing": 8 }
+    "tray": { "spacing": 8 },
+    "custom/settings": {
+        "format": "󰒓",
+        "tooltip-format": "Settings (Super+I)",
+        "on-click": "felineos-settings"
+    },
+    "custom/power": {
+        "format": "󰐥",
+        "tooltip-format": "Power (Super+Shift+E)",
+        "on-click": "felineos-power"
+    }
 }

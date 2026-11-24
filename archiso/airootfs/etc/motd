@@ -7,5 +7,6 @@ This is an early development build. Hyprland starts automatically on tty1;
 if it fails you land here. Start it again with [35mstart-hyprland[0m.
 
 There is no felineOS installer yet.
-For Wi-Fi, use [35miwctl[0m. Ethernet with DHCP works automatically.
+For Wi-Fi, click the network icon in the top bar, or use [35mnmtui[0m here.
+Ethernet works automatically.
 

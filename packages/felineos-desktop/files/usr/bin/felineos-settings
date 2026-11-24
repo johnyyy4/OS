@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# felineos-settings: the felineOS settings menu.
+# One place that opens the right tool for each setting. Opened with Super+I,
+# the gear in Waybar, or "Settings" in the app launcher.
+set -uo pipefail
+
+# "label|command" — the command runs when the label is picked.
+items=(
+    "󰖩  Wi-Fi|felineos-wifi"
+    "󰂯  Bluetooth|blueman-manager"
+    "󰍹  Displays (resolution, refresh rate, scale)|nwg-displays"
+    "󰕾  Sound|pavucontrol"
+    "󰏘  Appearance (theme, icons, cursor, fonts)|nwg-look"
+    "󰛳  Network connections (advanced)|nm-connection-editor"
+    "󰐥  Power|felineos-power"
+)
+
+idx=$(printf '%s\n' "${items[@]%%|*}" | fuzzel --dmenu --minimal-lines --index --prompt "Settings  ") || exit 0
+[[ $idx =~ ^[0-9]+$ ]] && (( idx < ${#items[@]} )) || exit 0
+exec ${items[idx]#*|}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+GenericName=felineOS Settings
+Comment=Wi-Fi, Bluetooth, displays, sound, appearance and power
+Keywords=settings;preferences;control;wifi;network;bluetooth;display;monitor;resolution;sound;theme;
+Icon=preferences-system
+Exec=felineos-settings
+Terminal=false
+Categories=Settings;

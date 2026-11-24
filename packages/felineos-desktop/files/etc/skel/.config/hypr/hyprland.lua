@@ -11,4 +11,4 @@ dofile("/usr/share/felineos/config/hypr/hyprland.lua")
 -- Examples (remove the "--" to enable):
 -- hl.config({ general = { gaps_out = 20 } })
 -- hl.config({ input = { kb_layout = "pl" } })
--- hl.bind("SUPER + B", hl.dsp.exec_cmd("firefox"))
+-- hl.bind("SUPER + T", hl.dsp.exec_cmd("thunar"))

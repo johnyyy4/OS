@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# felineos-wifi: pick and connect to a Wi-Fi network from a fuzzel menu.
+# Talks to NetworkManager through nmcli. Opened by clicking the network icon
+# in Waybar, or from felineos-settings.
+set -uo pipefail
+
+# All Wi-Fi notifications reuse one bubble, so "Connecting…" turns into
+# "Connected" (or the error) instead of stacking up.
+NID_FILE="${XDG_RUNTIME_DIR:-/tmp}/felineos-wifi.nid"
+notify() {
+    local id
+    id=$(cat "$NID_FILE" 2>/dev/null)
+    notify-send -a "Wi-Fi" -p ${id:+-r "$id"} "$@" >"$NID_FILE" 2>/dev/null || true
+}
+
+# fuzzel in dmenu mode; returns non-zero when the user presses Esc.
+menu() { fuzzel --dmenu --minimal-lines "$@"; }
+
+# Prints the UUIDs of saved Wi-Fi profiles for SSID $1.
+saved_profiles() {
+    local uuid type
+    while IFS=: read -r uuid type; do
+        [[ $type == 802-11-wireless ]] || continue
+        [[ $(nmcli -g 802-11-wireless.ssid connection show uuid "$uuid" 2>/dev/null) == "$1" ]] && echo "$uuid"
+    done < <(nmcli -t -f UUID,TYPE connection show)
+}
+
+# Strips "Error: " and nmcli's hints so the notification stays short.
+short_error() { sed -n '1{s/^Error: //;p}' <<<"$1"; }
+
+connect() {
+    local ssid=$1 security=$2 uuid out pw
+
+    if [[ $security == *802.1X* ]]; then
+        notify "$ssid needs a username and certificate" "Set it up in the advanced network settings."
+        exec nm-connection-editor
+    fi
+
+    # Known network: just bring the saved profile up.
+    mapfile -t uuids < <(saved_profiles "$ssid")
+    if (( ${#uuids[@]} )); then
+        notify "Connecting to $ssid…"
+        if out=$(nmcli connection up uuid "${uuids[0]}" 2>&1); then
+            notify "Connected to $ssid"
+            return
+        fi
+        # Most likely the password changed: forget it and ask again below.
+        for uuid in "${uuids[@]}"; do nmcli connection delete uuid "$uuid" >/dev/null 2>&1; done
+    fi
+
+    local args=()
+    if [[ -n $security && $security != "--" ]]; then
+        pw=$(menu --password --prompt-only "Password for $ssid: ") || return
+        [[ -n $pw ]] || return
+        args=(password "$pw")
+    fi
+
+    notify "Connecting to $ssid…"
+    if out=$(nmcli device wifi connect "$ssid" "${args[@]}" 2>&1); then
+        notify "Connected to $ssid"
+    else
+        # Don't keep a profile with a wrong password around: next time we ask again.
+        mapfile -t uuids < <(saved_profiles "$ssid")
+        for uuid in "${uuids[@]}"; do nmcli connection delete uuid "$uuid" >/dev/null 2>&1; done
+        notify "Couldn't connect to $ssid" "$(short_error "$out")"
+    fi
+}
+
+# Menu for the network we're already on.
+manage_active() {
+    local ssid=$1 uuid choice
+    uuid=$(nmcli -t -f UUID,TYPE connection show --active | awk -F: '$2 == "802-11-wireless" {print $1; exit}')
+    choice=$(printf '%s\n' "󰖪  Disconnect" "󰆴  Forget this network" | menu --prompt "$ssid  ") || return
+    case $choice in
+        *Disconnect) nmcli connection down uuid "$uuid" >/dev/null && notify "Disconnected from $ssid" ;;
+        *Forget*)    nmcli connection delete uuid "$uuid" >/dev/null && notify "Forgot $ssid" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+
+if ! nmcli -t general status >/dev/null 2>&1; then
+    notify -u critical "NetworkManager isn't running" "Start it with: sudo systemctl enable --now NetworkManager"
+    exit 1
+fi
+if ! nmcli -t -f TYPE device | grep -qx wifi; then
+    notify "No Wi-Fi adapter found" "Plug in a cable, or check that your Wi-Fi card has a driver."
+    exit 1
+fi
+
+rescan=auto
+while :; do
+    if [[ $(nmcli radio wifi) != enabled ]]; then
+        printf '%s\n' "󰖩  Turn Wi-Fi on" | menu --prompt "Wi-Fi is off  " >/dev/null || exit 0
+        nmcli radio wifi on
+        notify "Wi-Fi on" "Looking for networks…"
+        sleep 3
+        rescan=yes
+        continue
+    fi
+
+    # One row per network name: the one we're on first, then strongest first. SSID is the last field, so colons inside it are safe.
+    labels=() ssids=() secs=() active=()
+    declare -A seen=()
+    while IFS= read -r line; do
+        inuse=${line%%:*};   line=${line#*:}
+        signal=${line%%:*};  line=${line#*:}
+        security=${line%%:*}; ssid=${line#*:}
+        [[ -n $ssid && -z ${seen[$ssid]:-} ]] || continue
+        seen[$ssid]=1
+        if   (( signal >= 75 )); then bars="󰤨"
+        elif (( signal >= 50 )); then bars="󰤥"
+        elif (( signal >= 25 )); then bars="󰤢"
+        else                          bars="󰤟"
+        fi
+        lock=""; [[ -n $security && $security != "--" ]] && lock="  󰌾"
+        if [[ $inuse == "*" ]]; then
+            labels+=("$bars  $ssid$lock    (connected)"); active+=(1)
+        else
+            labels+=("$bars  $ssid$lock"); active+=(0)
+        fi
+        ssids+=("$ssid"); secs+=("$security")
+    done < <(nmcli -t --escape no -f IN-USE,SIGNAL,SECURITY,SSID device wifi list --rescan "$rescan" 2>/dev/null \
+             | sort -t: -k1,1r -k2,2nr)
+    unset seen
+
+    extras=("󰑐  Scan again" "󰖪  Turn Wi-Fi off" "󰒓  Advanced settings")
+
+    idx=$(printf '%s\n' "${labels[@]}" "${extras[@]}" | menu --index --prompt "Wi-Fi  ") || exit 0
+    [[ $idx =~ ^[0-9]+$ ]] || exit 0
+    n=${#labels[@]}
+
+    if (( idx < n )); then
+        if (( active[idx] )); then manage_active "${ssids[idx]}"; else connect "${ssids[idx]}" "${secs[idx]}"; fi
+        exit 0
+    fi
+    case $(( idx - n )) in
+        0) notify "Scanning for networks…"; rescan=yes ;;
+        1) nmcli radio wifi off; notify "Wi-Fi off"; exit 0 ;;
+        2) exec nm-connection-editor ;;
+        *) exit 0 ;;
+    esac
+done

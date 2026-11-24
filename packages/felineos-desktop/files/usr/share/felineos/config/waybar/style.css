@@ -54,5 +54,21 @@ window#waybar {
     border-radius: 8px;
     background: @surface;
 }
+#custom-settings, #custom-power {
+    padding: 0 12px;
+    margin: 4px 2px;
+    border-radius: 8px;
+    background: @surface;
+    font-size: 15px;
+}
+#custom-power { margin-right: 4px; }
+#network:hover, #pulseaudio:hover, #custom-settings:hover {
+    background: @muted;
+}
+#custom-power:hover {
+    background: @accent;
+    color: @base;
+}
+
 #battery.warning  { color: @accent2; }
 #battery.critical { color: #ff5c5c; }

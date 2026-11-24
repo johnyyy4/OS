@@ -2,7 +2,7 @@
 Description=Detect timezone for the felineOS live session
 # Runs before the desktop starts so the clock is right from the first frame.
 # Gives up after ~8s without network, so offline boots aren't held up long.
-After=systemd-networkd.service systemd-resolved.service
+After=NetworkManager.service systemd-resolved.service
 Before=getty@tty1.service
 
 [Service]

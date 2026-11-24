@@ -59,6 +59,22 @@ On boot it guesses the timezone from your public IP (ipapi.co, fallback ip-api.c
 ## Display
 Resolution is automatic: Hyprland uses each monitor's native resolution (1080p, 1440p, 4K...).
 **TODO:** some high-refresh monitors report 60 Hz as their preferred mode; we still need an automatic "highest refresh rate at native resolution" step.
+To change resolution, refresh rate, scale or layout by hand: Settings → Displays (nwg-displays). It saves to `~/.config/hypr/monitors.lua`, which the felineOS defaults load automatically.
+
+## Settings
+There is no desktop right-click menu (Hyprland has no desktop to click). Settings live in one menu, opened with **Super + I**, the gear in the top bar, a right-click on the cat button, or "Settings" in the app launcher:
+
+| Entry | Opens |
+|---|---|
+| Wi-Fi | felineOS Wi-Fi menu (also: click the network icon in the bar) |
+| Bluetooth | Blueman |
+| Displays | nwg-displays |
+| Sound | pavucontrol |
+| Appearance | nwg-look (GTK theme, icons, cursor, fonts) |
+| Network connections | nm-connection-editor (VPN, static IP, enterprise Wi-Fi) |
+| Power | lock / log out / suspend / reboot / shut down |
+
+Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default to a dark theme (adw-gtk3-dark, orange accent).
 
 ## Default keybinds
 | Keys | Action |
@@ -68,11 +84,13 @@ Resolution is automatic: Hyprland uses each monitor's native resolution (1080p, 
 | Super + Q | Close window |
 | Super + E | File manager (Thunar) |
 | Super + G | Steam |
+| Super + B | Browser (Firefox) |
+| Super + I | Settings |
 | Super + V | Toggle floating |
 | Super + 1–0 | Switch workspace |
 | Super + Shift + 1–0 | Move window to workspace |
 | Print | Screenshot a region to clipboard |
-| Super + Shift + E | Exit Hyprland |
+| Super + Shift + E | Power menu (log out, reboot, shut down) |
 
 ## Layout
 - `archiso/`: the archiso profile, based on the official `releng` profile

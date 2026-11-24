@@ -1,0 +1,8 @@
+// felineOS: let administrators (group wheel) who are sitting at the computer
+// save Wi-Fi networks without typing their password, like other desktop distros.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.NetworkManager.settings.modify.system" &&
+        subject.isInGroup("wheel") && subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});

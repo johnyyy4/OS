@@ -1,0 +1,10 @@
+[Desktop Entry]
+# felineOS: friendlier name for nwg-look in the app launcher
+Type=Application
+Name=Appearance
+GenericName=Theme, icons, cursor and fonts
+Exec=nwg-look
+Icon=nwg-look
+Terminal=false
+Categories=Settings;DesktopSettings;
+Keywords=theme;gtk;icons;cursor;font;dark;

@@ -2,7 +2,7 @@
 # felineOS Hyprland desktop: pulls in the desktop apps and installs the default
 # "Tabby" theme as system-wide defaults in /etc/xdg (users override in ~/.config).
 pkgname=felineos-desktop
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="felineOS Hyprland desktop: default configs, Tabby theme and wallpapers"
 arch=('any')
@@ -11,8 +11,13 @@ license=('GPL-3.0-or-later')
 depends=(
     hyprland xdg-desktop-portal-hyprland xdg-desktop-portal-gtk
     hyprpolkitagent polkit qt6-wayland xorg-xwayland
-    waybar fuzzel mako kitty swaybg thunar pavucontrol
+    waybar fuzzel mako libnotify kitty swaybg thunar gvfs pavucontrol
     wl-clipboard grim slurp brightnessctl playerctl
+    firefox
+    # Settings: Wi-Fi, Bluetooth, displays, appearance (felineos-settings opens them)
+    networkmanager nm-connection-editor
+    bluez bluez-utils blueman
+    nwg-displays nwg-look adw-gtk-theme
     pipewire pipewire-alsa pipewire-pulse wireplumber
     noto-fonts noto-fonts-emoji ttf-jetbrains-mono-nerd
 )
@@ -21,6 +26,9 @@ package() {
     # Files live next to this PKGBUILD in files/, laid out like the target system.
     cd "$startdir/files"
     find . -type f -print0 | while IFS= read -r -d '' f; do
-        install -Dm644 "$f" "$pkgdir/${f#./}"
+        case $f in
+            ./usr/bin/*) install -Dm755 "$f" "$pkgdir/${f#./}" ;;
+            *)           install -Dm644 "$f" "$pkgdir/${f#./}" ;;
+        esac
     done
 }

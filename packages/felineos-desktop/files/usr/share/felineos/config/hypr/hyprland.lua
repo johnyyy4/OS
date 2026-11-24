@@ -25,6 +25,16 @@ hl.monitor({
     scale    = "auto",
 })
 
+-- Monitor setup saved by the Displays tool (nwg-displays) wins over the default above.
+local hyprUserDir = (os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")) .. "/hypr/"
+for _, name in ipairs({ "monitors.lua", "workspaces.lua" }) do
+    local f = io.open(hyprUserDir .. name, "r")
+    if f then
+        f:close()
+        dofile(hyprUserDir .. name)
+    end
+end
+
 
 ---------------------
 ---- MY PROGRAMS ----
@@ -33,6 +43,7 @@ hl.monitor({
 local terminal    = "kitty"
 local fileManager = "thunar"
 local menu        = "fuzzel"
+local browser     = "firefox"
 local wallpaper   = "/usr/share/backgrounds/felineos/black-cat.png"
 
 
@@ -190,11 +201,13 @@ local mainMod = "SUPER"
 
 hl.bind(mainMod .. " + Return", hl.dsp.exec_cmd(terminal))
 hl.bind(mainMod .. " + Q", hl.dsp.window.close())
-hl.bind(mainMod .. " + SHIFT + E", hl.dsp.exec_cmd("hyprctl dispatch 'hl.dsp.exit()'"))
+hl.bind(mainMod .. " + SHIFT + E", hl.dsp.exec_cmd("felineos-power"))
 hl.bind(mainMod .. " + E", hl.dsp.exec_cmd(fileManager))
 hl.bind(mainMod .. " + V", hl.dsp.window.float({ action = "toggle" }))
 hl.bind(mainMod .. " + Space", hl.dsp.exec_cmd(menu))
 hl.bind(mainMod .. " + G", hl.dsp.exec_cmd("steam"))
+hl.bind(mainMod .. " + B", hl.dsp.exec_cmd(browser))
+hl.bind(mainMod .. " + I", hl.dsp.exec_cmd("felineos-settings"))
 hl.bind(mainMod .. " + J", hl.dsp.layout("togglesplit"))
 hl.bind("Print", hl.dsp.exec_cmd('grim -g "$(slurp)" - | wl-copy'))
 
@@ -238,6 +251,16 @@ hl.window_rule({
     name  = "suppress-maximize-events",
     match = { class = ".*" },
     suppress_event = "maximize",
+})
+
+-- Settings tools open as centered floating windows (tiled they get squeezed
+-- and their buttons end up off-screen).
+hl.window_rule({
+    name  = "felineos-settings-float",
+    match = { class = "^(nwg-displays|nwg-look|blueman-manager|blueman-adapters|org.pulseaudio.pavucontrol|nm-connection-editor)$" },
+    float  = true,
+    center = true,
+    size   = { "(monitor_w*0.7)", "(monitor_h*0.7)" },
 })
 
 hl.window_rule({
