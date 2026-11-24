@@ -3,7 +3,7 @@
 # "Tabby" theme as system-wide defaults in /etc/xdg (users override in ~/.config).
 pkgname=felineos-desktop
 pkgver=0.2.0
-pkgrel=1
+pkgrel=2
 pkgdesc="felineOS Hyprland desktop: default configs, Tabby theme and wallpapers"
 arch=('any')
 url="https://github.com/johnyyy4/OS"

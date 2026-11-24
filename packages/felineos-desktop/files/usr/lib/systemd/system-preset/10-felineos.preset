@@ -1,0 +1,10 @@
+# felineOS service defaults. systemd applies presets on a system's first boot
+# (and on `systemctl preset-all`, which the installer runs); the first matching
+# line across all preset files wins, and this file sorts before systemd's own.
+enable NetworkManager.service
+enable NetworkManager-dispatcher.service
+enable NetworkManager-wait-online.service
+enable bluetooth.service
+# NetworkManager handles networking; don't let systemd's defaults start these too.
+disable systemd-networkd*
+disable iwd.service
