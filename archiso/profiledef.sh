@@ -13,6 +13,9 @@ pacman_conf="pacman.conf"
 airootfs_image_type="squashfs"
 airootfs_image_tool_options=('-comp' 'xz' '-Xbcj' 'x86,arm64' '-b' '1M' '-Xdict-size' '1M')
 bootstrap_tarball_compression=('zstd' '-c' '-T0' '--auto-threads=logical' '--long' '-19')
+# Live overlay (tmpfs) size. archiso default is 256M, too small for Steam's
+# bootstrap download. A percentage scales with RAM; tmpfs only uses what's written.
+kernel_params_x86_64="cow_spacesize=50%"
 kernel_params_aarch64="clk_ignore_unused pd_ignore_unused arm64.nopauth"
 file_permissions=(
   ["/etc/shadow"]="0:0:400"
