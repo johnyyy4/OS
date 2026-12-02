@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Install felineOS
+Comment=Install felineOS on this computer
+Keywords=install;installer;setup;disk;
+Icon=system-software-install
+Exec=kitty --title "Install felineOS" sudo /usr/local/bin/felineos-install
+Terminal=false
+Categories=System;

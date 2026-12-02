@@ -1,0 +1,339 @@
+#!/usr/bin/env bash
+# felineos-install: install felineOS from the live USB onto a whole disk.
+#
+# What it does (in order):
+#   1. Asks: disk, keyboard layout, timezone, hostname, user name, password
+#   2. Wipes the disk: GPT with BIOS-boot (1 MiB) + EFI (512 MiB) + btrfs (rest)
+#   3. btrfs subvolumes @ @home @log @pkg @snapshots, zstd compression
+#   4. pacstrap: Arch base, linux-zen + linux-lts, felineOS packages from [felineos]
+#   5. Configures: locale, timezone, user, sudo, GRUB (+ bootable snapshots),
+#      snapper + snap-pac, zram swap, greetd + tuigreet, NetworkManager
+#
+# Needs root and internet. Log: /tmp/felineos-install.log (copied to the new system).
+set -euo pipefail
+
+TITLE="felineOS installer"
+LOG=/tmp/felineos-install.log
+MNT=/mnt
+MIN_DISK_GIB=32
+TARGET_PACKAGES=(
+    base linux-zen linux-lts linux-firmware sof-firmware amd-ucode intel-ucode
+    btrfs-progs dosfstools grub efibootmgr grub-btrfs inotify-tools
+    snapper snap-pac zram-generator
+    sudo nano vim man-db man-pages base-devel git
+    greetd greetd-tuigreet
+    felineos-keyring felineos-desktop felineos-gaming
+    # Explicit, so pacman doesn't ask (or guess) which Vulkan driver to use.
+    vulkan-radeon lib32-vulkan-radeon vulkan-intel lib32-vulkan-intel
+)
+
+# --- helpers -------------------------------------------------------------------
+die() {
+    echo "ERROR: $*" | tee -a "$LOG" >&2
+    whiptail --title "$TITLE" --msgbox "Installation failed:\n\n$*\n\nLog: $LOG" 14 70 || true
+    exit 1
+}
+log() { echo "==> $*" | tee -a "$LOG"; }
+# whiptail draws on the terminal and prints the answer on stderr: swap them.
+ask() { whiptail --title "$TITLE" "$@" 3>&1 1>&2 2>&3; }
+part() {  # part /dev/nvme0n1 2 -> /dev/nvme0n1p2, part /dev/sda 2 -> /dev/sda2
+    if [[ $1 =~ [0-9]$ ]]; then echo "${1}p$2"; else echo "$1$2"; fi
+}
+cleanup() {
+    swapoff -a 2>/dev/null || true
+    umount -R "$MNT" 2>/dev/null || true
+}
+
+# --- checks --------------------------------------------------------------------
+[[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+command -v whiptail >/dev/null || { echo "whiptail missing (package libnewt)"; exit 1; }
+: > "$LOG"
+# Any failing command: show where, instead of silently quitting.
+trap 'die "A step failed (line $LINENO)."' ERR
+
+if [[ -d /sys/firmware/efi ]]; then
+    BOOTMODE=uefi
+    # Our GRUB isn't signed: Secure Boot must be off.
+    sb=$(od -An -t u1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | awk '{print $NF}' || true)
+    if [[ $sb == 1 ]]; then
+        ask --yesno "Secure Boot is ON.\n\nfelineOS can't boot with Secure Boot yet. You can install now, but you must turn Secure Boot OFF in your BIOS/UEFI settings before the installed system will start.\n\nContinue anyway?" 14 70 || exit 0
+    fi
+else
+    BOOTMODE=bios
+fi
+
+if ! curl -sfI --max-time 10 https://archlinux.org >/dev/null; then
+    die "No internet connection. Connect with the network icon in the bar (or a cable), then start the installer again."
+fi
+
+ask --yesno "Welcome to felineOS!\n\nThis installs felineOS on a WHOLE disk. Everything on that disk will be erased.\n\nYou'll be asked a few questions first; nothing is changed until you confirm at the end.\n\nContinue?" 15 70 || exit 0
+
+# --- 1. questions --------------------------------------------------------------
+# Disk: every real disk except the USB we booted from.
+live_disk=""
+if src=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null); then
+    live_disk=$(lsblk -no PKNAME "$src" 2>/dev/null | head -1 || true)
+fi
+disks=()
+while read -r name size type model; do
+    [[ $type == disk ]] || continue
+    [[ $name == "/dev/$live_disk" ]] && continue
+    [[ $name =~ ^/dev/(zram|loop|sr) ]] && continue
+    disks+=("$name" "$(numfmt --to=iec "$size")  ${model:-}")
+done < <(lsblk -dpnbo NAME,SIZE,TYPE,MODEL)
+(( ${#disks[@]} )) || die "No disk found to install to."
+
+DISK=$(ask --menu "Choose the disk to install felineOS on.\nEVERYTHING on it will be erased." 18 70 8 "${disks[@]}") || exit 0
+disk_bytes=$(lsblk -dnbo SIZE "$DISK")
+(( disk_bytes >= MIN_DISK_GIB * 1024**3 )) || die "$DISK is too small: felineOS needs at least $MIN_DISK_GIB GiB."
+
+# Keyboard: Hyprland (XKB) layout name + matching console keymap.
+KB=$(ask --menu "Keyboard layout" 20 60 12 \
+    us "English (US)" \
+    pl "Polish (programmer)" \
+    gb "English (UK)" \
+    de "German" \
+    fr "French" \
+    es "Spanish" \
+    it "Italian" \
+    cz "Czech" \
+    se "Swedish" \
+    no "Norwegian" \
+    fi "Finnish" \
+    other "Type another layout code") || exit 0
+if [[ $KB == other ]]; then
+    KB=$(ask --inputbox "Keyboard layout code (e.g. 'ua', 'hu', 'br'):" 10 60) || exit 0
+    [[ $KB =~ ^[a-z]{2,3}$ && -f /usr/share/xkeyboard-config-2/symbols/$KB ]] || die "Unknown keyboard layout '$KB'."
+fi
+case $KB in
+    gb) KEYMAP=uk ;;
+    pl) KEYMAP=pl ;;
+    cz) KEYMAP=cz-qwertz ;;
+    se) KEYMAP=sv-latin1 ;;
+    no) KEYMAP=no-latin1 ;;
+    *)  KEYMAP=$KB ;;
+esac
+# Not every XKB code is a console keymap; fall back to us for the text console only.
+localectl list-keymaps 2>/dev/null | grep -x "$KEYMAP" >/dev/null || KEYMAP=us
+
+# Timezone: the live USB guessed one from the internet; offer it first.
+TZ_GUESS=$(readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||' || true)
+TZ_CHOICE=""
+if [[ -n $TZ_GUESS && $TZ_GUESS != UTC ]]; then
+    ask --yesno "Timezone: $TZ_GUESS\n\nIs that right?" 10 60 && TZ_CHOICE=$TZ_GUESS
+fi
+if [[ -z $TZ_CHOICE ]]; then
+    regions=()
+    while read -r r; do regions+=("$r" ""); done < <(timedatectl list-timezones | cut -d/ -f1 | sort -u)
+    region=$(ask --menu "Timezone: region" 20 50 12 "${regions[@]}") || exit 0
+    cities=()
+    while read -r c; do cities+=("$c" ""); done < <(timedatectl list-timezones | grep "^$region/" | cut -d/ -f2-)
+    if (( ${#cities[@]} )); then
+        TZ_CHOICE="$region/$(ask --menu "Timezone: city" 20 50 12 "${cities[@]}")" || exit 0
+    else
+        TZ_CHOICE=$region
+    fi
+fi
+
+HOSTNAME_=$(ask --inputbox "Computer name (hostname):" 10 60 "felineos") || exit 0
+[[ $HOSTNAME_ =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] || die "Invalid computer name '$HOSTNAME_': use letters, digits and '-'."
+
+while :; do
+    USERNAME=$(ask --inputbox "Your user name (lowercase, e.g. 'alex'):" 10 60) || exit 0
+    [[ $USERNAME =~ ^[a-z_][a-z0-9_-]{0,31}$ && $USERNAME != root ]] && break
+    ask --msgbox "'$USERNAME' isn't a valid user name.\nUse lowercase letters, digits, '-' and '_', starting with a letter." 10 60
+done
+FULLNAME=$(ask --inputbox "Your full name (optional):" 10 60) || exit 0
+FULLNAME=$(printf '%s' "$FULLNAME" | tr -d '"$`\\:')  # goes into /etc/passwd and a script
+
+while :; do
+    PASS1=$(ask --passwordbox "Password for $USERNAME (also used for sudo):" 10 60) || exit 0
+    PASS2=$(ask --passwordbox "Type the password again:" 10 60) || exit 0
+    if [[ -z $PASS1 ]]; then ask --msgbox "The password can't be empty." 8 50
+    elif [[ $PASS1 != "$PASS2" ]]; then ask --msgbox "The passwords don't match. Try again." 8 50
+    else break; fi
+done
+
+ask --yesno --defaultno "Ready to install. Please check:\n
+  Disk:       $DISK ($(numfmt --to=iec "$disk_bytes")) - WILL BE ERASED
+  Boot mode:  $BOOTMODE
+  Keyboard:   $KB
+  Timezone:   $TZ_CHOICE
+  Computer:   $HOSTNAME_
+  User:       $USERNAME\n
+Erase $DISK and install felineOS?" 18 70 || exit 0
+
+# --- 2. partitions -------------------------------------------------------------
+trap cleanup EXIT
+cleanup
+log "Wiping $DISK"
+# Stop anything still using the disk (old swap, mounts).
+for p in $(lsblk -lnpo NAME "$DISK" | tail -n +2); do
+    swapoff "$p" 2>/dev/null || true
+    umount "$p" 2>/dev/null || true
+done
+wipefs -af "$DISK" >>"$LOG" 2>&1
+sgdisk --zap-all "$DISK" >>"$LOG" 2>&1
+# One layout for both boot modes: BIOS boot for GRUB on old PCs, EFI for UEFI.
+sgdisk -n1:0:+1M   -t1:EF02 -c1:"BIOS boot" \
+       -n2:0:+512M -t2:EF00 -c2:"EFI" \
+       -n3:0:0     -t3:8300 -c3:"felineOS" "$DISK" >>"$LOG" 2>&1
+partprobe "$DISK" 2>/dev/null || true
+udevadm settle
+ESP=$(part "$DISK" 2)
+ROOT=$(part "$DISK" 3)
+
+log "Formatting $ESP (FAT32) and $ROOT (btrfs)"
+mkfs.fat -F32 -n EFI "$ESP" >>"$LOG" 2>&1
+mkfs.btrfs -f -L felineOS "$ROOT" >>"$LOG" 2>&1
+
+# --- 3. btrfs subvolumes -------------------------------------------------------
+# @snapshots is separate so rolling back / never deletes the snapshots themselves;
+# @home, @log and @pkg are left out of root snapshots (your files, logs, package cache).
+mount "$ROOT" "$MNT"
+for sv in @ @home @log @pkg @snapshots; do btrfs subvolume create "$MNT/$sv" >>"$LOG"; done
+umount "$MNT"
+
+OPTS=noatime,compress=zstd:1
+mount -o "$OPTS,subvol=@" "$ROOT" "$MNT"
+mkdir -p "$MNT"/{home,var/log,var/cache/pacman/pkg,.snapshots,efi}
+mount -o "$OPTS,subvol=@home"      "$ROOT" "$MNT/home"
+mount -o "$OPTS,subvol=@log"       "$ROOT" "$MNT/var/log"
+mount -o "$OPTS,subvol=@pkg"       "$ROOT" "$MNT/var/cache/pacman/pkg"
+mount -o "$OPTS,subvol=@snapshots" "$ROOT" "$MNT/.snapshots"
+mount -o fmask=0077,dmask=0077 "$ESP" "$MNT/efi"
+
+# --- 4. packages ---------------------------------------------------------------
+# Live pacman.conf + multilib (Steam) + our signed [felineos] repo.
+PACCONF=/tmp/felineos-pacman.conf
+sed '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf > "$PACCONF"
+cat >> "$PACCONF" <<'EOF'
+
+[felineos]
+SigLevel = Required
+Include = /etc/pacman.d/felineos-mirrorlist
+EOF
+
+log "Installing packages (this takes a while)"
+pacstrap -K -C "$PACCONF" "$MNT" "${TARGET_PACKAGES[@]}" 2>&1 | tee -a "$LOG" \
+    || die "Installing packages failed. Check the internet connection and try again."
+# The installed system gets the same repos.
+cp "$PACCONF" "$MNT/etc/pacman.conf"
+
+# --- 5. configuration ----------------------------------------------------------
+log "Configuring the system"
+genfstab -U "$MNT" >> "$MNT/etc/fstab"
+
+ln -sf "/usr/share/zoneinfo/$TZ_CHOICE" "$MNT/etc/localtime"
+sed -i 's/^#\(en_US.UTF-8 UTF-8\)/\1/' "$MNT/etc/locale.gen"
+echo "LANG=en_US.UTF-8" > "$MNT/etc/locale.conf"
+echo "KEYMAP=$KEYMAP" > "$MNT/etc/vconsole.conf"
+echo "$HOSTNAME_" > "$MNT/etc/hostname"
+cat > "$MNT/etc/hosts" <<EOF
+127.0.0.1   localhost
+::1         localhost
+127.0.1.1   $HOSTNAME_.localdomain $HOSTNAME_
+EOF
+
+# sudo for the wheel group (password required, unlike the live USB).
+echo "%wheel ALL=(ALL:ALL) ALL" > "$MNT/etc/sudoers.d/10-wheel"
+chmod 440 "$MNT/etc/sudoers.d/10-wheel"
+
+# Swap in compressed RAM instead of a swap file (zswap off: it'd double-compress).
+cat > "$MNT/etc/systemd/zram-generator.conf" <<'EOF'
+# felineOS: compressed swap in RAM (half of RAM, at most 8 GiB)
+[zram0]
+zram-size = min(ram / 2, 8192)
+compression-algorithm = zstd
+EOF
+
+# Initramfs: busybox (udev) init, because grub-btrfs-overlayfs is an ash hook.
+# It lets read-only snapshots boot from the GRUB menu (changes then live in RAM).
+mkdir -p "$MNT/etc/mkinitcpio.conf.d"
+cat > "$MNT/etc/mkinitcpio.conf.d/10-felineos.conf" <<'EOF'
+# felineOS (written by felineos-install)
+HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block filesystems fsck grub-btrfs-overlayfs)
+EOF
+
+# GRUB
+sed -i \
+    -e 's/^GRUB_DISTRIBUTOR=.*/GRUB_DISTRIBUTOR="felineOS"/' \
+    -e 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=3/' \
+    -e 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="loglevel=3 quiet zswap.enabled=0"/' \
+    "$MNT/etc/default/grub"
+# Hide firmware "BootNext" entries (DVD drive, EFI shell, ...) from the menu.
+echo 'GRUB_DISABLE_BOOTNEXT=true' >> "$MNT/etc/default/grub"
+sed -i 's/^#\?GRUB_BTRFS_SUBMENUNAME=.*/GRUB_BTRFS_SUBMENUNAME="felineOS snapshots"/' "$MNT/etc/default/grub-btrfs/config"
+
+# snapper: config for / without `snapper create-config` (it would make its own
+# .snapshots subvolume inside @; ours is @snapshots, mounted already).
+install -Dm644 "$MNT/usr/share/snapper/config-templates/default" "$MNT/etc/snapper/configs/root"
+sed -i \
+    -e 's/^SUBVOLUME=.*/SUBVOLUME="\/"/' \
+    -e 's/^ALLOW_GROUPS=.*/ALLOW_GROUPS="wheel"/' \
+    -e 's/^SYNC_ACL=.*/SYNC_ACL="yes"/' \
+    -e 's/^TIMELINE_CREATE=.*/TIMELINE_CREATE="no"/' \
+    -e 's/^NUMBER_LIMIT=.*/NUMBER_LIMIT="10"/' \
+    -e 's/^NUMBER_LIMIT_IMPORTANT=.*/NUMBER_LIMIT_IMPORTANT="5"/' \
+    "$MNT/etc/snapper/configs/root"
+sed -i 's/^SNAPPER_CONFIGS=.*/SNAPPER_CONFIGS="root"/' "$MNT/etc/conf.d/snapper"
+chmod 750 "$MNT/.snapshots"
+
+# Login screen: tuigreet, starts Hyprland.
+cat > "$MNT/etc/greetd/config.toml" <<'EOF'
+# felineOS login screen (written by felineos-install)
+[terminal]
+vt = 1
+
+[default_session]
+command = "tuigreet --time --remember --asterisks --greeting 'Welcome to felineOS' --cmd start-hyprland"
+user = "greeter"
+EOF
+
+# Everything that needs to run inside the new system.
+arch-chroot "$MNT" /bin/bash -e >>"$LOG" 2>&1 <<EOF || die "Configuring the system failed."
+# Trust Arch's and our signing keys (the keyring packages' hooks may have run too early).
+pacman-key --populate archlinux felineos
+hwclock --systohc
+locale-gen
+useradd -m -G wheel,video,audio,input,gamemode -s /bin/bash -c "$FULLNAME" "$USERNAME"
+passwd -l root
+mkinitcpio -P
+if [[ $BOOTMODE == uefi ]]; then
+    grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=felineOS
+    # Second copy at the fallback path, for firmware that forgets boot entries.
+    grub-install --target=x86_64-efi --efi-directory=/efi --removable
+else
+    grub-install --target=i386-pc "$DISK"
+fi
+# Our preset (felineos-desktop) enables NetworkManager + bluetooth, disables networkd/iwd.
+systemctl preset-all
+systemctl enable greetd.service grub-btrfsd.service snapper-cleanup.timer fstrim.timer systemd-timesyncd.service
+EOF
+
+# Password via stdin (never on a command line).
+printf '%s:%s\n' "$USERNAME" "$PASS1" | arch-chroot "$MNT" chpasswd >>"$LOG" 2>&1 || die "Setting the password failed."
+unset PASS1 PASS2
+
+# Keyboard layout for Hyprland, in the user's own config (from /etc/skel).
+if [[ $KB != us ]]; then
+    printf '\n-- Keyboard layout chosen in the installer\nhl.config({ input = { kb_layout = "%s" } })\n' "$KB" \
+        >> "$MNT/home/$USERNAME/.config/hypr/hyprland.lua"
+fi
+
+# First snapshot = the freshly installed system, then the GRUB menu (which lists snapshots).
+arch-chroot "$MNT" snapper --no-dbus -c root create -d "felineOS installed" -u important=yes -c number >>"$LOG" 2>&1 \
+    || log "WARNING: first snapshot failed (see log), continuing"
+# Twice: grub-btrfs only adds its "snapshots" submenu once its own file exists.
+for _ in 1 2; do
+    arch-chroot "$MNT" grub-mkconfig -o /boot/grub/grub.cfg >>"$LOG" 2>&1 || die "Writing the boot menu failed."
+done
+
+cp "$LOG" "$MNT/var/log/felineos-install.log"
+log "Done"
+cleanup
+trap - EXIT
+
+if ask --yesno "felineOS is installed!\n\nRemove the USB stick when the screen goes dark, then log in as '$USERNAME'.\n\nReboot now?" 13 60; then
+    systemctl reboot
+fi

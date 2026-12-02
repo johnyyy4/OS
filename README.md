@@ -8,7 +8,7 @@ An Arch-based Linux distro focused on cats, gaming, built to be lightweight and 
 1. **Base ISO**: boots, felineOS branding, reproducible build 
 2. **Gaming base**: Steam, Proton, gamescope, MangoHud, GameMode, AMD/Intel drivers
 3. **Desktop**: Hyprland (Wayland) with a default felineOS rice, including cat-themed options *(in progress: "Tabby" theme)*
-4. **Installer**
+4. **Installer** *(first version: `felineos-install` on the live ISO, "Install felineOS" in the app menu)*
 5. **Later**: Steam console mode, own package repo, theme presets
 
 ## Building
@@ -20,6 +20,16 @@ sudo ./build.sh
 ```
 
 `build.sh` first builds our own packages (`packages/*`) into a local repo in `repo/`, then builds the ISO with them. The ISO ends up in `out/`.
+
+## Installing
+Boot the live USB, connect to the internet (network icon in the bar), then open **Install felineOS** from the app menu (Super+Space). The installer asks for a disk, keyboard layout, timezone, computer name and user, then **erases the whole disk** and installs:
+
+- btrfs (zstd compression) with subvolumes `@`, `@home`, `@log`, `@pkg`, `@snapshots`
+- snapper snapshots before and after every pacman update (snap-pac), bootable from the GRUB menu ("felineOS snapshots")
+- linux-zen, with linux-lts as a fallback under "Advanced options"
+- GRUB for UEFI and BIOS, zram swap, greetd + tuigreet login, NetworkManager
+
+Not supported yet: dual boot (whole disk only), disk encryption, Secure Boot (turn it off in the firmware settings).
 
 ## felineOS packages
 Everything felineOS-specific is shipped as normal pacman packages, so installed systems get fixes through `pacman -Syu`:
