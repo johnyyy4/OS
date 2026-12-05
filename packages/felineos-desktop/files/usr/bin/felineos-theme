@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# felineos-theme: felineOS color themes.
+#
+# A theme is a palette file (/usr/share/felineos/themes/*.palette: a few named
+# hex colors). This script fills the palette into the templates in
+# /usr/share/felineos/theme-templates and writes the results:
+#   - default theme (Tabby): /usr/share/felineos/config, generated when the
+#     package is built
+#   - the user's theme: ~/.config/felineos/theme, which wins over the default
+#     (Hyprland and the felineOS wrappers look there first, fuzzel finds it via
+#     XDG_CONFIG_DIRS, kitty includes it)
+# A user's own config in ~/.config/<app> still wins over both.
+#
+# Usage:
+#   felineos-theme                  pick a theme from a menu (Settings > Colors)
+#   felineos-theme list             list the themes
+#   felineos-theme current          print the current theme's name
+#   felineos-theme set NAME|FILE    use a theme (a name from `list`, or a .palette file)
+#   felineos-theme reset            back to the default theme
+#   felineos-theme path REL         print the config file in use, e.g. waybar/style.css
+#   felineos-theme render PALETTE OUTDIR   fill the templates (used by the package build)
+set -euo pipefail
+
+THEMES=/usr/share/felineos/themes
+TEMPLATES=${FELINEOS_THEME_TEMPLATES:-/usr/share/felineos/theme-templates}
+DEFAULT_DIR=/usr/share/felineos/config
+USER_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/theme
+KEYS=(name base surface muted text subtext accent accent2 urgent shadow gtk_accent)
+
+die() { echo "felineos-theme: $*" >&2; exit 1; }
+
+# Load a palette into the P associative array, checking every key.
+declare -A P
+load_palette() {
+    local file=$1 key
+    [[ -f $file ]] || die "no such palette: $file"
+    # Run the palette in a subshell so it can't touch our variables, and print
+    # only the known keys.
+    local values
+    values=$(env -i bash -c 'set -e; source "$1"; for k in "${@:2}"; do printf "%s=%s\n" "$k" "${!k-}"; done' _ "$file" "${KEYS[@]}") \
+        || die "can't read palette $file"
+    while IFS='=' read -r key value; do P[$key]=$value; done <<<"$values"
+    for key in "${KEYS[@]}"; do
+        case $key in
+            name)       [[ -n ${P[name]} && ${P[name]} != *[\"\\]* ]] || die "$file: bad name" ;;
+            gtk_accent) [[ ${P[gtk_accent]} =~ ^(blue|teal|green|yellow|orange|red|pink|purple|slate)$ ]] \
+                            || die "$file: gtk_accent must be blue, teal, green, yellow, orange, red, pink, purple or slate" ;;
+            *)          [[ ${P[$key]} =~ ^[0-9a-fA-F]{6}$ ]] || die "$file: $key must be 6 hex digits (RRGGBB), got '${P[$key]}'" ;;
+        esac
+    done
+}
+
+# Fill every template with the loaded palette, writing into $1 (same layout).
+render() {
+    local out=$1 tpl rel text key
+    [[ -d $TEMPLATES ]] || die "no templates in $TEMPLATES"
+    while IFS= read -r -d '' tpl; do
+        rel=${tpl#"$TEMPLATES"/}
+        text=$(<"$tpl")
+        for key in "${KEYS[@]}"; do text=${text//"{{$key}}"/${P[$key]}}; done
+        [[ $text != *'{{'*'}}'* ]] || die "$rel: unknown {{placeholder}} left"
+        mkdir -p "$out/$(dirname "$rel")"
+        printf '%s\n' "$text" > "$out/$rel.tmp"
+        mv "$out/$rel.tmp" "$out/$rel"
+    done < <(find "$TEMPLATES" -type f -print0)
+}
+
+palette_for() {
+    local arg=$1
+    if [[ -f $arg ]]; then echo "$arg"
+    elif [[ $arg =~ ^[a-z0-9_-]+$ && -f $THEMES/${arg}.palette ]]; then echo "$THEMES/${arg}.palette"
+    else die "unknown theme '$arg' (see: felineos-theme list)"; fi
+}
+
+current() {
+    if [[ -f $USER_DIR/current ]]; then cat "$USER_DIR/current"; else echo Tabby; fi
+}
+
+# Restart/reload whatever is running so the new colors show right away.
+reload_apps() {
+    [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] || return 0
+    hyprctl reload >/dev/null 2>&1 || true
+    if pgrep -x waybar >/dev/null; then
+        pkill -x waybar || true
+        hyprctl dispatch 'hl.dsp.exec_cmd("felineos-waybar")' >/dev/null 2>&1 || true
+    fi
+    if pgrep -x mako >/dev/null; then
+        pkill -x mako || true
+        hyprctl dispatch 'hl.dsp.exec_cmd("felineos-mako")' >/dev/null 2>&1 || true
+    fi
+    pkill -USR1 -x kitty 2>/dev/null || true    # kitty re-reads its config
+}
+
+set_gtk_accent() {
+    command -v gsettings >/dev/null || return 0
+    gsettings set org.gnome.desktop.interface accent-color "$1" 2>/dev/null || true
+}
+
+cmd_set() {
+    local palette tmp
+    palette=$(palette_for "$1")
+    load_palette "$palette"
+    mkdir -p "$(dirname "$USER_DIR")"
+    tmp=$(mktemp -d "$(dirname "$USER_DIR")/.theme.XXXXXX")
+    render "$tmp"
+    printf '%s\n' "${P[name]}" > "$tmp/current"
+    rm -rf "$USER_DIR"
+    mv "$tmp" "$USER_DIR"
+    set_gtk_accent "${P[gtk_accent]}"
+    reload_apps
+    echo "Theme: ${P[name]}"
+}
+
+cmd_reset() {
+    [[ -n $USER_DIR && $USER_DIR == */felineos/theme ]] || die "refusing to delete $USER_DIR"
+    rm -rf "$USER_DIR"
+    load_palette "$THEMES/tabby.palette"
+    set_gtk_accent "${P[gtk_accent]}"
+    reload_apps
+    echo "Theme: ${P[name]} (default)"
+}
+
+cmd_menu() {
+    local files=() labels=() f name cur idx
+    cur=$(current)
+    for f in "$THEMES"/*.palette; do
+        name=$(env -i bash -c 'source "$1"; echo "$name"' _ "$f" 2>/dev/null) || continue
+        files+=("$f")
+        if [[ $name == "$cur" ]]; then labels+=("󰏘  $name  (current)"); else labels+=("󰏘  $name"); fi
+    done
+    idx=$(printf '%s\n' "${labels[@]}" | fuzzel --dmenu --minimal-lines --index --prompt "Colors  ") || exit 0
+    [[ $idx =~ ^[0-9]+$ ]] && (( idx < ${#files[@]} )) || exit 0
+    if [[ ${files[idx]} == "$THEMES/tabby.palette" ]]; then cmd_reset; else cmd_set "${files[idx]}"; fi
+}
+
+case ${1:-menu} in
+    menu)    cmd_menu ;;
+    list)    for f in "$THEMES"/*.palette; do basename "$f" .palette; done ;;
+    current) current ;;
+    set)     [[ $# -eq 2 ]] || die "usage: felineos-theme set NAME|FILE"; cmd_set "$2" ;;
+    reset)   cmd_reset ;;
+    path)    [[ $# -eq 2 ]] || die "usage: felineos-theme path REL"
+             if [[ -f $USER_DIR/$2 ]]; then echo "$USER_DIR/$2"; else echo "$DEFAULT_DIR/$2"; fi ;;
+    render)  [[ $# -eq 3 ]] || die "usage: felineos-theme render PALETTE OUTDIR"
+             load_palette "$2"; render "$3" ;;
+    -h|--help|help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" ;;
+    *)       die "unknown command '$1' (see: felineos-theme --help)" ;;
+esac

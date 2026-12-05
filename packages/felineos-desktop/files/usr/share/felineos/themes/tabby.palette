@@ -1,0 +1,14 @@
+# felineOS theme palette: "Tabby" (the default). Orange tabby on dark warm brown.
+# Colors are hex RRGGBB without '#'. Used by felineos-theme to generate the
+# configs of Hyprland, Waybar, fuzzel, mako, kitty and hyprlock.
+name="Tabby"
+base=1e1b18       # backgrounds (bar, menus, notifications, terminal)
+surface=2a2521    # raised boxes on the bar
+muted=4a423b      # hover, inactive window borders
+text=f3e9df       # main text
+subtext=a89a8e    # secondary text
+accent=ff8c42     # main accent: active border, selection, workspace, cat button
+accent2=ffc15e    # second accent: clock, matches, border gradient
+urgent=ff5c5c     # errors, critical battery, urgent notifications
+shadow=0f0d0b     # window shadows
+gtk_accent=orange # GTK accent: blue teal green yellow orange red pink purple slate

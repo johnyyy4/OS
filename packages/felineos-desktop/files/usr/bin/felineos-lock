@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # felineos-lock: lock the screen with hyprlock, using ~/.config/hypr/hyprlock.conf
-# if the user has one, otherwise the felineOS default.
+# if the user has one, otherwise the felineOS lock screen in the current theme.
 # Used by Super+L, the power menu and hypridle (lock_cmd).
 pidof hyprlock >/dev/null && exit 0
 if [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hyprlock.conf ]]; then
     exec hyprlock "$@"
 fi
-exec hyprlock -c /usr/share/felineos/config/hypr/hyprlock.conf "$@"
+exec hyprlock -c "$(felineos-theme path hypr/hyprlock.conf)" "$@"

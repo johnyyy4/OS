@@ -1,0 +1,17 @@
+# TEMPLATE: felineos-theme fills in {{name}}, {{accent}}, ... from a palette in
+# /usr/share/felineos/themes. Generated copies: /usr/share/felineos/config (default)
+# and ~/.config/felineos/theme (the user's chosen theme).
+# felineOS notifications, theme "{{name}}"
+font=Noto Sans 11
+background-color=#{{base}}e6
+text-color=#{{text}}
+border-color=#{{accent}}
+border-size=2
+border-radius=12
+padding=12
+margin=12
+default-timeout=5000
+
+[urgency=critical]
+border-color=#{{urgent}}
+default-timeout=0

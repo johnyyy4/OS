@@ -6,11 +6,8 @@
 -- Based on the official Hyprland 0.57 example config (Lua).
 -- Docs: https://wiki.hypr.land/configuring/
 --
--- Palette ("Tabby", the default felineOS theme)
---   accent   #ff8c42  (orange tabby)
---   accent2  #ffc15e  (warm amber)
---   base     #1e1b18  (dark warm brown-black)
---   muted    #4a423b
+-- Colors come from the current theme (Settings > Colors, felineos-theme): see
+-- hypr/colors.lua in ~/.config/felineos/theme or /usr/share/felineos/config.
 
 ------------------
 ---- MONITORS ----
@@ -25,15 +22,32 @@ hl.monitor({
     scale    = "auto",
 })
 
+local configHome = os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")
+local function fileExists(path)
+    local f = io.open(path, "r")
+    if f then f:close() end
+    return f ~= nil
+end
+
 -- Monitor setup saved by the Displays tool (nwg-displays) wins over the default above.
-local hyprUserDir = (os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")) .. "/hypr/"
 for _, name in ipairs({ "monitors.lua", "workspaces.lua" }) do
-    local f = io.open(hyprUserDir .. name, "r")
-    if f then
-        f:close()
-        dofile(hyprUserDir .. name)
+    if fileExists(configHome .. "/hypr/" .. name) then
+        dofile(configHome .. "/hypr/" .. name)
     end
 end
+
+
+---------------
+---- THEME ----
+---------------
+
+-- The user's theme (written by felineos-theme) wins over the default (Tabby).
+local function themeFile(rel)
+    local user = configHome .. "/felineos/theme/" .. rel
+    if fileExists(user) then return user end
+    return "/usr/share/felineos/config/" .. rel
+end
+local theme = dofile(themeFile("hypr/colors.lua"))
 
 
 ---------------------
@@ -53,15 +67,13 @@ local wallpaper   = "/usr/share/backgrounds/felineos/black-cat.png"
 
 hl.on("hyprland.start", function ()
     hl.exec_cmd("swaybg -m fill -i " .. wallpaper)
-    -- Waybar would fall back to its own stock config in /etc/xdg, so point it at ours
-    -- unless the user has their own in ~/.config/waybar.
-    -- NOTE: use `test`, not `[ ... ]`: a leading "[...]" is Hyprland's exec-rules syntax.
-    hl.exec_cmd("test -f ~/.config/waybar/config.jsonc || test -f ~/.config/waybar/config && exec waybar || exec waybar -c /usr/share/felineos/config/waybar/config.jsonc -s /usr/share/felineos/config/waybar/style.css")
-    -- mako doesn't search XDG_CONFIG_DIRS, so point it at ours unless the user has their own.
-    hl.exec_cmd("test -f ~/.config/mako/config && exec mako || exec mako --config /usr/share/felineos/config/mako/config")
+    -- Bar and notifications in the current theme (or the user's own ~/.config/waybar, mako).
+    hl.exec_cmd("felineos-waybar")
+    hl.exec_cmd("felineos-mako")
     hl.exec_cmd("systemctl --user start hyprpolkitagent")
     -- Idle: dim, lock, screen off, suspend (/usr/share/felineos/config/hypr/hypridle.conf).
     -- Not on the live USB: it would suspend in the middle of a long install.
+    -- NOTE: use `test`, not `[ ... ]`: a leading "[...]" is Hyprland's exec-rules syntax.
     hl.exec_cmd("test -d /run/archiso || { test -f ~/.config/hypr/hypridle.conf && exec hypridle || exec hypridle -c /usr/share/felineos/config/hypr/hypridle.conf; }")
 end)
 
@@ -86,8 +98,8 @@ hl.config({
         border_size = 2,
 
         col = {
-            active_border   = { colors = {"rgba(ff8c42ee)", "rgba(ffc15eee)"}, angle = 45 },
-            inactive_border = "rgba(4a423baa)",
+            active_border   = { colors = {"rgba(" .. theme.accent .. "ee)", "rgba(" .. theme.accent2 .. "ee)"}, angle = 45 },
+            inactive_border = "rgba(" .. theme.muted .. "aa)",
         },
 
         resize_on_border = true,
@@ -112,7 +124,7 @@ hl.config({
             enabled      = true,
             range        = 8,
             render_power = 3,
-            color        = 0xee0f0d0b,
+            color        = tonumber("ee" .. theme.shadow, 16),
         },
 
         blur = {

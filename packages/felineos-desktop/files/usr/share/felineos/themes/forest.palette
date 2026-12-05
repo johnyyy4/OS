@@ -1,0 +1,13 @@
+# felineOS theme palette: "Forest". Dark forest green with a light leaf green
+# accent, bright enough to stand out against the green wallpaper.
+name="Forest"
+base=13201a
+surface=1c2e25
+muted=35503f
+text=e6f0e8
+subtext=9fb5a6
+accent=a8e07f
+accent2=e6d48a
+urgent=ff6b5c
+shadow=070d0a
+gtk_accent=green

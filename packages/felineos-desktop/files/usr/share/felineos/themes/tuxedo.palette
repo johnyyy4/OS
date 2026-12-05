@@ -1,0 +1,12 @@
+# felineOS theme palette: "Tuxedo". Black and white cat with a pink nose.
+name="Tuxedo"
+base=121212
+surface=1e1e1e
+muted=3a3a3a
+text=f5f5f5
+subtext=a8a8a8
+accent=f5f5f5
+accent2=f2a7b8
+urgent=ff5c5c
+shadow=000000
+gtk_accent=slate
