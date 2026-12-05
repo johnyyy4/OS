@@ -1,15 +1,13 @@
 [Unit]
 Description=Detect timezone for the felineOS live session
-# Runs before the desktop starts so the clock is right from the first frame.
-# Gives up after ~8s without network, so offline boots aren't held up long.
+# Runs next to the desktop, not before it, so a laptop that still has to join
+# Wi-Fi doesn't wait at a black screen. Keeps trying for a few minutes (until
+# the user connects), then tells Waybar to reload so the clock picks it up.
 After=NetworkManager.service systemd-resolved.service
-Before=getty@tty1.service
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
+Type=exec
 ExecStart=/usr/local/bin/felineos-live-timezone
-TimeoutStartSec=15
 
 [Install]
 WantedBy=multi-user.target

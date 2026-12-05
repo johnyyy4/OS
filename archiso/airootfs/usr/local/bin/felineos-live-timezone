@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # felineOS live ISO: guess the timezone from the public IP so the clock is right.
-# Tries for at most ~8 seconds; if there's no network it does nothing (stays on UTC).
+# Keeps trying for 5 minutes (the user may still have to join Wi-Fi); if there's no
+# network by then it does nothing (stays on UTC). Runs next to the desktop, so when
+# it finds the zone it reloads Waybar (SIGUSR2), whose clock caches the timezone.
 # The installed system sets the timezone in the installer instead.
 
-deadline=$((SECONDS + 8))
+deadline=$((SECONDS + 300))
 while (( SECONDS < deadline )); do
     for url in https://ipapi.co/timezone "http://ip-api.com/line?fields=timezone"; do
         tz=$(curl -fsS --max-time 2 "$url" 2>/dev/null | tr -d '[:space:]')
@@ -11,9 +13,10 @@ while (( SECONDS < deadline )); do
         if [[ $tz =~ ^[A-Za-z_]+(/[A-Za-z0-9_+-]+)+$ && -f /usr/share/zoneinfo/$tz ]]; then
             ln -sf "/usr/share/zoneinfo/$tz" /etc/localtime
             echo "Timezone set to $tz"
+            pkill -USR2 -x waybar || true
             exit 0
         fi
     done
-    sleep 1
+    sleep 3
 done
 echo "Could not detect timezone, staying on UTC"
