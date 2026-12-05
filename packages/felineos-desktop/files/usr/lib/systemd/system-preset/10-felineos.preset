@@ -5,6 +5,12 @@ enable NetworkManager.service
 enable NetworkManager-dispatcher.service
 enable NetworkManager-wait-online.service
 enable bluetooth.service
+# Power modes (saver / balanced / performance), from Settings > Power mode.
+enable power-profiles-daemon.service
+# Weekly package cache cleanup (see paccache.service.d/10-felineos.conf).
+enable paccache.timer
+# Firewall; the installer turns it on (ENABLED=yes) and opens Steam's LAN ports.
+enable ufw.service
 # NetworkManager handles networking; don't let systemd's defaults start these too.
 disable systemd-networkd*
 disable iwd.service

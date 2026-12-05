@@ -48,15 +48,17 @@ connect() {
         for uuid in "${uuids[@]}"; do nmcli connection delete uuid "$uuid" >/dev/null 2>&1; done
     fi
 
-    local args=()
+    # The password goes to nmcli on stdin (--ask), never on its command line,
+    # where other programs could read it from the process list.
+    local ask=() pw=""
     if [[ -n $security && $security != "--" ]]; then
         pw=$(menu --password --prompt-only "Password for $ssid: ") || return
         [[ -n $pw ]] || return
-        args=(password "$pw")
+        ask=(--ask)
     fi
 
     notify "Connecting to $ssid…"
-    if out=$(nmcli device wifi connect "$ssid" "${args[@]}" 2>&1); then
+    if out=$(nmcli "${ask[@]}" device wifi connect "$ssid" 2>&1 <<<"$pw"); then
         notify "Connected to $ssid"
     else
         # Don't keep a profile with a wrong password around: next time we ask again.

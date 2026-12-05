@@ -12,7 +12,8 @@
 #   3. btrfs subvolumes @ @home @log @pkg @snapshots, zstd compression
 #   4. ranks fast mirrors (reflector), then pacstrap: Arch base, linux-zen + linux-lts, felineOS packages from [felineos]
 #   5. Configures: locale, timezone, user, sudo, GRUB (+ bootable snapshots),
-#      snapper + snap-pac, zram swap, greetd + tuigreet, NetworkManager
+#      snapper + snap-pac, zram swap, greetd + tuigreet, NetworkManager,
+#      ufw firewall (incoming blocked except Steam LAN features)
 #
 # Needs root and internet. Log: /tmp/felineos-install.log (copied to the new system).
 set -euo pipefail
@@ -418,6 +419,15 @@ fi
 # Our preset (felineos-desktop) enables NetworkManager + bluetooth, disables networkd/iwd.
 systemctl preset-all
 systemctl enable greetd.service grub-btrfsd.service snapper-cleanup.timer fstrim.timer systemd-timesyncd.service
+# Firewall (ufw.service is enabled by the preset): block incoming connections,
+# except Steam's LAN features (profiles shipped by felineos-desktop), and those
+# only from local networks: with IPv6 "anywhere" can mean the whole internet.
+for app in "Steam Remote Play" "Steam LAN"; do
+    for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10; do
+        ufw allow from "\$net" to any app "\$app" || echo "WARNING: ufw rule \$app from \$net failed"
+    done
+done
+sed -i 's/^ENABLED=no/ENABLED=yes/' /etc/ufw/ufw.conf
 EOF
 
 # Password via stdin (never on a command line).

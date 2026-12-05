@@ -2,14 +2,14 @@
 
 An Arch-based Linux distro focused on cats, gaming, built to be lightweight and easy to rice
 
-**Status:** no.
+**Status:** early development. Boots, installs (also next to Windows) and runs Steam; tested in VMs and on one laptop.
 
 ## Roadmap
 1. **Base ISO**: boots, felineOS branding, reproducible build 
 2. **Gaming base**: Steam, Proton, gamescope, MangoHud, GameMode, AMD/Intel drivers
-3. **Desktop**: Hyprland (Wayland) with a default felineOS rice, including cat-themed options *(in progress: "Tabby" theme)*
-4. **Installer** *(first version: `felineos-install` on the live ISO, "Install felineOS" in the app menu)*
-5. **Later**: Steam console mode, own package repo, theme presets
+3. **Desktop**: Hyprland (Wayland) with a default felineOS rice and cat-themed color themes (Tabby, Tuxedo, Forest)
+4. **Installer**: `felineos-install` on the live ISO ("Install felineOS" in the app menu), whole disk or next to Windows
+5. **Later**: Steam console mode, colors from the wallpaper, NVIDIA support, disk encryption
 
 ## Building
 Requires an Arch Linux host.
@@ -22,18 +22,25 @@ sudo ./build.sh
 `build.sh` first builds our own packages (`packages/*`) into a local repo in `repo/`, then builds the ISO with them. The ISO ends up in `out/`.
 
 ## Installing
-Boot the live USB, connect to the internet (network icon in the bar), then open **Install felineOS** from the app menu (Super+Space). The installer asks for a disk, keyboard layout, timezone, computer name and user, then **erases the whole disk** and installs:
+Boot the live USB, connect to the internet (network icon in the bar), then open **Install felineOS** from the app menu (Super+Space). The installer asks how to install, then for a disk, keyboard layout, timezone, computer name and user:
+
+- **Erase a whole disk**: felineOS gets the whole disk.
+- **Next to Windows (dual boot)**, UEFI + GPT only: felineOS goes into the disk's largest free space and shares the existing EFI partition (never formatted); Windows appears in the felineOS boot menu. First shrink Windows in Disk Management (at least 32 GB, leave it "Unallocated"), turn off Fast Startup, and suspend BitLocker if it's on.
+
+It picks the fastest mirrors for your country, then installs:
 
 - btrfs (zstd compression) with subvolumes `@`, `@home`, `@log`, `@pkg`, `@snapshots`
 - snapper snapshots before and after every pacman update (snap-pac), bootable from the GRUB menu ("felineOS snapshots")
 - linux-zen, with linux-lts as a fallback under "Advanced options"
 - GRUB for UEFI and BIOS, zram swap, greetd + tuigreet login, NetworkManager
+- ufw firewall: incoming connections blocked, except Steam Remote Play and Steam LAN transfers from your local network (`sudo ufw status`; open more with `sudo ufw allow PORT`)
+- weekly package cache cleanup (keeps the 2 newest versions), power modes (power-profiles-daemon)
 
-Not supported yet: dual boot (whole disk only), disk encryption, Secure Boot (turn it off in the firmware settings).
+Not supported yet: disk encryption, Secure Boot (turn it off in the firmware settings), NVIDIA drivers.
 
 ## felineOS packages
 Everything felineOS-specific is shipped as normal pacman packages, so installed systems get fixes through `pacman -Syu`:
-- `felineos-desktop`: Hyprland and desktop apps, plus the Tabby theme installed as defaults in `/usr/share/felineos/config` (Hyprland, Waybar, fuzzel, mako) and `/etc/xdg/kitty` and wallpapers. We never overwrite files owned by other packages.
+- `felineos-desktop`: Hyprland and desktop apps, the felineOS tools (`felineos-settings`, `-wifi`, `-power`, `-powermode`, `-lock`, `-theme`), color themes, lock screen and idle settings, defaults in `/usr/share/felineos/config` and `/etc/xdg/kitty`, wallpapers. We never overwrite files owned by other packages.
 - `felineos-gaming`: Steam, gamescope, MangoHud, GameMode, Mesa and Vulkan drivers for AMD and Intel.
 - `felineos-keyring`: the team's public signing keys (from `keyring/`), so pacman can verify the `[felineos]` repo. Also ships `/etc/pacman.d/felineos-mirrorlist`.
 
@@ -54,17 +61,25 @@ It builds only packages that are newer than the published ones, signs them with 
 
 **Keys:** a new or lost key means changing `keyring/*.asc` and the fingerprint lists in `packages/felineos-keyring/PKGBUILD`, then bumping its `pkgrel` and publishing. A lost key goes into `_revoked`, not just deleted.
 
+### Themes
+**Settings → Colors** (or `felineos-theme set tuxedo`) switches the colors of Hyprland, Waybar, fuzzel, mako, kitty, the lock screen and the GTK accent, live.
+- A theme is a palette: `/usr/share/felineos/themes/*.palette` (a few named hex colors). To make your own, copy one, change the colors, and run `felineos-theme set /path/to/mine.palette`.
+- `felineos-theme` fills the palette into the templates in `/usr/share/felineos/theme-templates`. The default (Tabby) is generated into `/usr/share/felineos/config` when the package is built; your chosen theme goes to `~/.config/felineos/theme` and wins over it. `felineos-theme reset` goes back to Tabby.
+- In kitty only the background, text, cursor and selection follow the theme; the 16 terminal colors stay the same so `ls`, git and vim stay readable.
+
 ### Ricing
 - **Hyprland:** `~/.config/hypr/hyprland.lua` loads the felineOS defaults with `dofile(...)`. Add your changes below that line and they override the defaults, while you still get theme updates.
-- **Waybar, fuzzel, mako:** copy the folder from `/usr/share/felineos/config/<app>/` to `~/.config/<app>/` and edit your copy. Yours wins.
+- **Waybar, fuzzel, mako, hyprlock:** copy the generated file from `/usr/share/felineos/config/<app>/` to `~/.config/<app>/` and edit your copy. Yours wins over every theme.
+- **Idle times** (dim 5 min, lock 10, screen off 11, suspend 30): copy `/usr/share/felineos/config/hypr/hypridle.conf` to `~/.config/hypr/`.
 - **kitty:** copy `/etc/xdg/kitty/kitty.conf` to `~/.config/kitty/kitty.conf`.
 
 ## Testing in a VM
 Boot the ISO in QEMU/virt-manager with **UEFI, Secure Boot off**. archiso images aren't signed for Secure Boot.
 Hyprland needs 3D acceleration: use a **Virtio** video device with **3D acceleration** on, and Spice display with **OpenGL** on.
+To test dual boot, install Windows 11 in a UEFI VM first (no TPM needed if you bypass its checks), shrink C:, then install felineOS "next to Windows".
 
 The live system logs in as user `feline` (no password, passwordless sudo) and starts Hyprland.
-On boot it guesses the timezone from your public IP (ipapi.co, fallback ip-api.com), waiting at most ~8 s; offline it stays on UTC.
+In the background it guesses the timezone from your public IP (ipapi.co, fallback ip-api.com), retrying for 5 minutes so you have time to join Wi-Fi; offline it stays on UTC.
 
 ## Display
 Resolution is automatic: Hyprland uses each monitor's native resolution (1080p, 1440p, 4K...).
@@ -80,11 +95,13 @@ There is no desktop right-click menu (Hyprland has no desktop to click). Setting
 | Bluetooth | Blueman |
 | Displays | nwg-displays |
 | Sound | pavucontrol |
+| Colors | felineOS color theme (Tabby, Tuxedo, Forest) |
 | Appearance | nwg-look (GTK theme, icons, cursor, fonts) |
 | Network connections | nm-connection-editor (VPN, static IP, enterprise Wi-Fi) |
+| Power mode | power saver / balanced / performance |
 | Power | lock / log out / suspend / reboot / shut down |
 
-Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default to a dark theme (adw-gtk3-dark, orange accent).
+Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default to a dark theme (adw-gtk3-dark) with the theme's accent color.
 
 ## Default keybinds
 | Keys | Action |
@@ -100,7 +117,8 @@ Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default t
 | Super + 1–0 | Switch workspace |
 | Super + Shift + 1–0 | Move window to workspace |
 | Print | Screenshot a region to clipboard |
-| Super + Shift + E | Power menu (log out, reboot, shut down) |
+| Super + L | Lock screen |
+| Super + Shift + E | Power menu (lock, log out, suspend, reboot, shut down) |
 
 ## Layout
 - `archiso/`: the archiso profile, based on the official `releng` profile
@@ -108,8 +126,8 @@ Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default t
   - `packages.x86_64`: packages included in the live system
   - `airootfs/`: files copied into the live system
 - `packages/`: felineOS's own packages (PKGBUILD + `files/` laid out like the target system)
-- `assets/wallpapers/`: wallpaper sources (SVG). Re-render with `rsvg-convert -w 3840 -h 2160 black-cat.svg -o black-cat.png`
   - `efiboot/`, `grub/`, `syslinux/`: boot menus
+- `assets/wallpapers/`: wallpaper sources (SVG). Re-render with `rsvg-convert -w 3840 -h 2160 black-cat.svg -o black-cat.png`
 - `build.sh`: builds the ISO
 - `scripts/publish-repo.sh`: publishes the signed `[felineos]` package repo
 - `keyring/`: the team's public package signing keys

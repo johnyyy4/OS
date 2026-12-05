@@ -18,10 +18,9 @@
         "on-click": "fuzzel",
         "on-click-right": "felineos-settings"
     },
+    // Click and scroll switch workspaces (built in, works with Hyprland's Lua dispatchers).
     "hyprland/workspaces": {
-        "format": "{id}",
-        "on-scroll-up": "hyprctl dispatch workspace e+1",
-        "on-scroll-down": "hyprctl dispatch workspace e-1"
+        "format": "{id}"
     },
     "clock": {
         "format": "{:%H:%M}",

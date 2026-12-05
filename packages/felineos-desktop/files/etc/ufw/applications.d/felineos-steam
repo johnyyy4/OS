@@ -1,0 +1,11 @@
+# felineOS: Steam's local-network features for the ufw firewall.
+# The installer allows "Steam Remote Play" and "Steam LAN"; see `sudo ufw status`.
+[Steam Remote Play]
+title=Steam Remote Play and In-Home Streaming
+description=Stream games to/from other computers on your network
+ports=27031:27036/udp|27036:27037/tcp
+
+[Steam LAN]
+title=Steam local network game transfers
+description=Copy installed games from other computers on your network
+ports=27040/tcp
