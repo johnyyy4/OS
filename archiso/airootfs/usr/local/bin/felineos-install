@@ -10,7 +10,7 @@
 #                 disk's existing EFI partition (never formats it); other OSes
 #                 (Windows) are added to the GRUB menu by os-prober
 #   3. btrfs subvolumes @ @home @log @pkg @snapshots, zstd compression
-#   4. pacstrap: Arch base, linux-zen + linux-lts, felineOS packages from [felineos]
+#   4. ranks fast mirrors (reflector), then pacstrap: Arch base, linux-zen + linux-lts, felineOS packages from [felineos]
 #   5. Configures: locale, timezone, user, sudo, GRUB (+ bootable snapshots),
 #      snapper + snap-pac, zram swap, greetd + tuigreet, NetworkManager
 #
@@ -282,6 +282,26 @@ mount -o "$OPTS,subvol=@snapshots" "$ROOT" "$MNT/.snapshots"
 mount -o fmask=0077,dmask=0077 "$ESP" "$MNT/efi"
 
 # --- 4. packages ---------------------------------------------------------------
+# Fast mirrors: the live mirrorlist has every HTTPS mirror enabled in file order
+# (worldwide, then countries A-Z), which can be very slow. Rank recent mirrors in
+# the chosen timezone's country by download speed; fall back to worldwide, then to
+# the stock list. pacstrap copies the result to the installed system.
+rank_mirrors() {
+    timeout 120 reflector --protocol https --age 24 --latest 25 --fastest 8 \
+        --sort rate --download-timeout 4 --save "$MIRRORS_TMP" "$@" >>"$LOG" 2>&1 \
+        && (( $(grep -c '^Server' "$MIRRORS_TMP") >= 3 ))
+}
+MIRRORS_TMP=/tmp/felineos-mirrorlist
+country=$(awk -F'\t' -v tz="$TZ_CHOICE" '$3 == tz {print $1; exit}' /usr/share/zoneinfo/zone.tab)
+log "Finding fast mirrors${country:+ (country: $country)}"
+if { [[ -n $country ]] && rank_mirrors --country "$country"; } || rank_mirrors; then
+    cp /etc/pacman.d/mirrorlist /etc/pacman.d/mirrorlist.live
+    cp "$MIRRORS_TMP" /etc/pacman.d/mirrorlist
+    grep '^Server' /etc/pacman.d/mirrorlist | tee -a "$LOG"
+else
+    log "Couldn't rank mirrors, using the default list"
+fi
+
 # Live pacman.conf + multilib (Steam) + our signed [felineos] repo.
 PACCONF=/tmp/felineos-pacman.conf
 sed '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf > "$PACCONF"
