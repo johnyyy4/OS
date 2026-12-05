@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# felineos-install: install felineOS from the live USB onto a whole disk.
+# felineos-install: install felineOS from the live USB, on a whole disk or next
+# to another OS (dual boot).
 #
 # What it does (in order):
-#   1. Asks: disk, keyboard layout, timezone, hostname, user name, password
-#   2. Wipes the disk: GPT with BIOS-boot (1 MiB) + EFI (512 MiB) + btrfs (rest)
+#   1. Asks: install type, disk, keyboard layout, timezone, hostname, user name, password
+#   2. Partitions, depending on the install type:
+#      erase:     wipes the disk: GPT with BIOS-boot (1 MiB) + EFI (512 MiB) + btrfs (rest)
+#      alongside: (UEFI + GPT only) btrfs in the largest free space; reuses the
+#                 disk's existing EFI partition (never formats it); other OSes
+#                 (Windows) are added to the GRUB menu by os-prober
 #   3. btrfs subvolumes @ @home @log @pkg @snapshots, zstd compression
 #   4. pacstrap: Arch base, linux-zen + linux-lts, felineOS packages from [felineos]
 #   5. Configures: locale, timezone, user, sudo, GRUB (+ bootable snapshots),
@@ -16,6 +21,8 @@ TITLE="felineOS installer"
 LOG=/tmp/felineos-install.log
 MNT=/mnt
 MIN_DISK_GIB=32
+MIN_ESP_FREE_MIB=10   # GRUB needs ~1 MiB on a shared EFI partition; kernels live on btrfs
+ESP_GUID=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
 TARGET_PACKAGES=(
     base linux-zen linux-lts linux-firmware sof-firmware amd-ucode intel-ucode
     btrfs-progs dosfstools grub efibootmgr grub-btrfs inotify-tools
@@ -30,7 +37,7 @@ TARGET_PACKAGES=(
 # --- helpers -------------------------------------------------------------------
 die() {
     echo "ERROR: $*" | tee -a "$LOG" >&2
-    whiptail --title "$TITLE" --msgbox "Installation failed:\n\n$*\n\nLog: $LOG" 14 70 || true
+    whiptail --title "$TITLE" --msgbox "Installation failed:\n\n$*\n\nLog: $LOG" 22 76 || true
     exit 1
 }
 log() { echo "==> $*" | tee -a "$LOG"; }
@@ -66,9 +73,16 @@ if ! curl -sfI --max-time 10 https://archlinux.org >/dev/null; then
     die "No internet connection. Connect with the network icon in the bar (or a cable), then start the installer again."
 fi
 
-ask --yesno "Welcome to felineOS!\n\nThis installs felineOS on a WHOLE disk. Everything on that disk will be erased.\n\nYou'll be asked a few questions first; nothing is changed until you confirm at the end.\n\nContinue?" 15 70 || exit 0
+ask --yesno "Welcome to felineOS!\n\nYou can install felineOS on a whole disk (erasing it), or next to Windows or another OS that's already installed (dual boot).\n\nYou'll be asked a few questions first; nothing is changed until you confirm at the end.\n\nContinue?" 15 70 || exit 0
 
 # --- 1. questions --------------------------------------------------------------
+MODE=erase
+if [[ $BOOTMODE == uefi ]]; then
+    MODE=$(ask --menu "How do you want to install felineOS?" 16 74 2 \
+        alongside "Next to Windows / another OS (dual boot, keeps your data)" \
+        erase     "Erase a whole disk and use it only for felineOS") || exit 0
+fi
+
 # Disk: every real disk except the USB we booted from.
 live_disk=""
 if src=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null); then
@@ -83,9 +97,49 @@ while read -r name size type model; do
 done < <(lsblk -dpnbo NAME,SIZE,TYPE,MODEL)
 (( ${#disks[@]} )) || die "No disk found to install to."
 
-DISK=$(ask --menu "Choose the disk to install felineOS on.\nEVERYTHING on it will be erased." 18 70 8 "${disks[@]}") || exit 0
-disk_bytes=$(lsblk -dnbo SIZE "$DISK")
-(( disk_bytes >= MIN_DISK_GIB * 1024**3 )) || die "$DISK is too small: felineOS needs at least $MIN_DISK_GIB GiB."
+if [[ $MODE == erase ]]; then
+    DISK=$(ask --menu "Choose the disk to install felineOS on.\nEVERYTHING on it will be erased." 18 70 8 "${disks[@]}") || exit 0
+    disk_bytes=$(lsblk -dnbo SIZE "$DISK")
+    (( disk_bytes >= MIN_DISK_GIB * 1024**3 )) || die "$DISK is too small: felineOS needs at least $MIN_DISK_GIB GiB."
+else
+    DISK=$(ask --menu "Choose the disk that has Windows (or your other OS) on it.\nNothing on it will be erased: felineOS goes into its free space." 18 74 8 "${disks[@]}") || exit 0
+
+    [[ $(lsblk -dno PTTYPE "$DISK") == gpt ]] \
+        || die "$DISK doesn't use a GPT partition table (it's an old MBR disk), so dual boot isn't supported on it yet."
+
+    # The disk's existing EFI partition (Windows Boot Manager lives there).
+    ESP=$(lsblk -lnpo NAME,PARTTYPE "$DISK" | awk -v g="$ESP_GUID" 'tolower($2)==g {print $1; exit}')
+    [[ -n $ESP ]] || die "No EFI partition found on $DISK, so there's no existing UEFI system to install next to.\n\nIf Windows is on another disk, choose 'Erase a whole disk' and pick a disk that's empty."
+    esp_tmp=$(mktemp -d)
+    mount -o ro "$ESP" "$esp_tmp" || die "Can't read the EFI partition $ESP."
+    esp_free=$(df --output=avail -B1M "$esp_tmp" | tail -1 | tr -d ' ')
+    umount "$esp_tmp"; rmdir "$esp_tmp"
+    (( esp_free >= MIN_ESP_FREE_MIB )) || die "The EFI partition $ESP is almost full (${esp_free} MiB free, felineOS needs $MIN_ESP_FREE_MIB MiB)."
+
+    # Largest free block on the disk (sgdisk: first/last sector of the largest gap).
+    ss=$(blockdev --getss "$DISK")
+    first=$(sgdisk -F "$DISK" 2>/dev/null | tail -1)
+    last=$(sgdisk -E "$DISK" 2>/dev/null | tail -1)
+    free_bytes=0
+    [[ $first =~ ^[0-9]+$ && $last =~ ^[0-9]+$ ]] && (( first > 0 && last > first )) \
+        && free_bytes=$(( (last - first + 1) * ss ))
+    if (( free_bytes < MIN_DISK_GIB * 1024**3 )); then
+        die "Not enough free space on $DISK: the largest free space is $(numfmt --to=iec "$free_bytes"), felineOS needs at least $MIN_DISK_GIB GiB (more for games).\n\nMake room in Windows first:\n  1. Right-click Start > Disk Management\n  2. Right-click (C:) > Shrink Volume\n  3. Shrink by at least $(( MIN_DISK_GIB * 1024 )) MB (e.g. 102400 MB = 100 GB)\n  4. Leave the new space 'Unallocated', then boot this USB again."
+    fi
+    disk_bytes=$free_bytes
+
+    # BitLocker: Windows may ask for the recovery key once the boot menu changes.
+    if lsblk -lnpo FSTYPE "$DISK" | grep -qx BitLocker; then
+        ask --yesno --defaultno "BitLocker is ON for a partition on this disk.\n\nAfter installing, Windows may ask for your BitLocker RECOVERY KEY at the next start. Without it you can lose access to Windows.\n\nBefore continuing: in Windows, suspend BitLocker (Control Panel > BitLocker > Suspend protection), or make sure you have the recovery key (aka.ms/myrecoverykey).\n\nContinue anyway?" 18 74 || exit 0
+    fi
+
+    ask --yesno "Before installing next to Windows, please check:\n
+ - Back up anything important. The installer only adds a partition in free space, but a backup is always a good idea.
+ - Fast Startup must be OFF in Windows (Control Panel > Power Options > Choose what the power buttons do), and Windows must be shut down, not hibernated.\n
+These partitions on $DISK will be kept:\n
+$(lsblk -lno NAME,SIZE,FSTYPE,LABEL "$DISK" | tail -n +2)\n
+Continue?" 24 76 || exit 0
+fi
 
 # Keyboard: Hyprland (XKB) layout name + matching console keymap.
 KB=$(ask --menu "Keyboard layout" 20 60 12 \
@@ -154,37 +208,61 @@ while :; do
     else break; fi
 done
 
+if [[ $MODE == erase ]]; then
+    disk_line="$DISK ($(numfmt --to=iec "$disk_bytes")) - WILL BE ERASED"
+    question="Erase $DISK and install felineOS?"
+else
+    disk_line="$DISK: new $(numfmt --to=iec "$disk_bytes") partition in free space
+              (other partitions kept, boot files added to $ESP)"
+    question="Install felineOS next to your other OS?"
+fi
 ask --yesno --defaultno "Ready to install. Please check:\n
-  Disk:       $DISK ($(numfmt --to=iec "$disk_bytes")) - WILL BE ERASED
+  Install:    $MODE
+  Disk:       $disk_line
   Boot mode:  $BOOTMODE
   Keyboard:   $KB
   Timezone:   $TZ_CHOICE
   Computer:   $HOSTNAME_
   User:       $USERNAME\n
-Erase $DISK and install felineOS?" 18 70 || exit 0
+$question" 20 76 || exit 0
 
 # --- 2. partitions -------------------------------------------------------------
 trap cleanup EXIT
 cleanup
-log "Wiping $DISK"
-# Stop anything still using the disk (old swap, mounts).
+# Stop anything still using the disk (old swap, mounts, auto-mounted Windows drives).
 for p in $(lsblk -lnpo NAME "$DISK" | tail -n +2); do
     swapoff "$p" 2>/dev/null || true
     umount "$p" 2>/dev/null || true
 done
-wipefs -af "$DISK" >>"$LOG" 2>&1
-sgdisk --zap-all "$DISK" >>"$LOG" 2>&1
-# One layout for both boot modes: BIOS boot for GRUB on old PCs, EFI for UEFI.
-sgdisk -n1:0:+1M   -t1:EF02 -c1:"BIOS boot" \
-       -n2:0:+512M -t2:EF00 -c2:"EFI" \
-       -n3:0:0     -t3:8300 -c3:"felineOS" "$DISK" >>"$LOG" 2>&1
-partprobe "$DISK" 2>/dev/null || true
-udevadm settle
-ESP=$(part "$DISK" 2)
-ROOT=$(part "$DISK" 3)
+if [[ $MODE == erase ]]; then
+    log "Wiping $DISK"
+    wipefs -af "$DISK" >>"$LOG" 2>&1
+    sgdisk --zap-all "$DISK" >>"$LOG" 2>&1
+    # One layout for both boot modes: BIOS boot for GRUB on old PCs, EFI for UEFI.
+    sgdisk -n1:0:+1M   -t1:EF02 -c1:"BIOS boot" \
+           -n2:0:+512M -t2:EF00 -c2:"EFI" \
+           -n3:0:0     -t3:8300 -c3:"felineOS" "$DISK" >>"$LOG" 2>&1
+    partprobe "$DISK" 2>/dev/null || true
+    udevadm settle
+    ESP=$(part "$DISK" 2)
+    ROOT=$(part "$DISK" 3)
 
-log "Formatting $ESP (FAT32) and $ROOT (btrfs)"
-mkfs.fat -F32 -n EFI "$ESP" >>"$LOG" 2>&1
+    log "Formatting $ESP (FAT32) and $ROOT (btrfs)"
+    mkfs.fat -F32 -n EFI "$ESP" >>"$LOG" 2>&1
+else
+    log "Adding a felineOS partition in the free space of $DISK"
+    sgdisk -p "$DISK" >>"$LOG" 2>&1
+    parts_before=$(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2=="part" {print $1}' | sort)
+    # Partition number 0 = first unused; start/end 0 = the largest free block.
+    sgdisk -n0:0:0 -t0:8300 -c0:"felineOS" "$DISK" >>"$LOG" 2>&1
+    partprobe "$DISK" 2>/dev/null || true
+    udevadm settle
+    ROOT=$(comm -13 <(echo "$parts_before") <(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2=="part" {print $1}' | sort))
+    [[ -n $ROOT && $ROOT != *$'\n'* && -b $ROOT ]] \
+        || die "The new partition was created but can't be found (got '$ROOT'). Reboot the live USB and try again; nothing else was changed."
+    sgdisk -p "$DISK" >>"$LOG" 2>&1
+    log "Formatting $ROOT (btrfs); keeping the existing EFI partition $ESP"
+fi
 mkfs.btrfs -f -L felineOS "$ROOT" >>"$LOG" 2>&1
 
 # --- 3. btrfs subvolumes -------------------------------------------------------
@@ -213,6 +291,9 @@ cat >> "$PACCONF" <<'EOF'
 SigLevel = Required
 Include = /etc/pacman.d/felineos-mirrorlist
 EOF
+
+# Dual boot: os-prober finds Windows for the GRUB menu; ntfs-3g to open Windows drives.
+[[ $MODE == alongside ]] && TARGET_PACKAGES+=(os-prober ntfs-3g)
 
 log "Installing packages (this takes a while)"
 pacstrap -K -C "$PACCONF" "$MNT" "${TARGET_PACKAGES[@]}" 2>&1 | tee -a "$LOG" \
@@ -263,6 +344,11 @@ sed -i \
     "$MNT/etc/default/grub"
 # Hide firmware "BootNext" entries (DVD drive, EFI shell, ...) from the menu.
 echo 'GRUB_DISABLE_BOOTNEXT=true' >> "$MNT/etc/default/grub"
+if [[ $MODE == alongside ]]; then
+    # Add Windows (and any other OS) to the menu; longer timeout to pick it.
+    sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=5/' "$MNT/etc/default/grub"
+    echo 'GRUB_DISABLE_OS_PROBER=false' >> "$MNT/etc/default/grub"
+fi
 sed -i 's/^#\?GRUB_BTRFS_SUBMENUNAME=.*/GRUB_BTRFS_SUBMENUNAME="felineOS snapshots"/' "$MNT/etc/default/grub-btrfs/config"
 
 # snapper: config for / without `snapper create-config` (it would make its own
@@ -302,7 +388,10 @@ mkinitcpio -P
 if [[ $BOOTMODE == uefi ]]; then
     grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=felineOS
     # Second copy at the fallback path, for firmware that forgets boot entries.
-    grub-install --target=x86_64-efi --efi-directory=/efi --removable
+    # Not on a shared EFI partition: that path may belong to Windows.
+    if [[ $MODE == erase ]]; then
+        grub-install --target=x86_64-efi --efi-directory=/efi --removable
+    fi
 else
     grub-install --target=i386-pc "$DISK"
 fi
@@ -334,6 +423,9 @@ log "Done"
 cleanup
 trap - EXIT
 
+if [[ $MODE == alongside ]]; then
+    ask --msgbox "felineOS is installed next to your other OS!\n\nAt every start you'll see the felineOS boot menu: Windows is listed there too (if it's missing, run 'sudo grub-mkconfig -o /boot/grub/grub.cfg' in felineOS).\n\nIf Windows shows the wrong time afterwards: Linux keeps the hardware clock in UTC, Windows in local time. Fix it in Windows by running this in an admin terminal:\n\nreg add HKLM\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation /v RealTimeIsUniversal /d 1 /t REG_DWORD /f" 22 78
+fi
 if ask --yesno "felineOS is installed!\n\nRemove the USB stick when the screen goes dark, then log in as '$USERNAME'.\n\nReboot now?" 13 60; then
     systemctl reboot
 fi
