@@ -60,6 +60,9 @@ hl.on("hyprland.start", function ()
     -- mako doesn't search XDG_CONFIG_DIRS, so point it at ours unless the user has their own.
     hl.exec_cmd("test -f ~/.config/mako/config && exec mako || exec mako --config /usr/share/felineos/config/mako/config")
     hl.exec_cmd("systemctl --user start hyprpolkitagent")
+    -- Idle: dim, lock, screen off, suspend (/usr/share/felineos/config/hypr/hypridle.conf).
+    -- Not on the live USB: it would suspend in the middle of a long install.
+    hl.exec_cmd("test -d /run/archiso || { test -f ~/.config/hypr/hypridle.conf && exec hypridle || exec hypridle -c /usr/share/felineos/config/hypr/hypridle.conf; }")
 end)
 
 
@@ -202,6 +205,7 @@ local mainMod = "SUPER"
 hl.bind(mainMod .. " + Return", hl.dsp.exec_cmd(terminal))
 hl.bind(mainMod .. " + Q", hl.dsp.window.close())
 hl.bind(mainMod .. " + SHIFT + E", hl.dsp.exec_cmd("felineos-power"))
+hl.bind(mainMod .. " + L", hl.dsp.exec_cmd("felineos-lock"))
 hl.bind(mainMod .. " + E", hl.dsp.exec_cmd(fileManager))
 hl.bind(mainMod .. " + V", hl.dsp.window.float({ action = "toggle" }))
 hl.bind(mainMod .. " + Space", hl.dsp.exec_cmd(menu))

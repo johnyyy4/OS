@@ -2,8 +2,8 @@
 # felineOS Hyprland desktop: pulls in the desktop apps and installs the default
 # "Tabby" theme as system-wide defaults in /etc/xdg (users override in ~/.config).
 pkgname=felineos-desktop
-pkgver=0.2.0
-pkgrel=2
+pkgver=0.3.0
+pkgrel=1
 pkgdesc="felineOS Hyprland desktop: default configs, Tabby theme and wallpapers"
 arch=('any')
 url="https://github.com/johnyyy4/OS"
@@ -14,6 +14,8 @@ depends=(
     waybar fuzzel mako libnotify kitty swaybg thunar gvfs pavucontrol
     wl-clipboard grim slurp brightnessctl playerctl
     firefox
+    # Lock screen + idle (dim, lock, screen off, suspend)
+    hyprlock hypridle
     # Settings: Wi-Fi, Bluetooth, displays, appearance (felineos-settings opens them)
     networkmanager nm-connection-editor
     bluez bluez-utils blueman

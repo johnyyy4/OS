@@ -3,13 +3,11 @@
 # Opened with Super+Shift+E or the power button in Waybar.
 set -uo pipefail
 
-items=()
-command -v hyprlock >/dev/null && items+=("󰌾  Lock")
-items+=("󰍃  Log out" "󰤄  Suspend" "󰜉  Reboot" "󰐥  Shut down")
+items=("󰌾  Lock" "󰍃  Log out" "󰤄  Suspend" "󰜉  Reboot" "󰐥  Shut down")
 
 choice=$(printf '%s\n' "${items[@]}" | fuzzel --dmenu --minimal-lines --prompt "Power  ") || exit 0
 case $choice in
-    *Lock)      exec hyprlock ;;
+    *Lock)      exec felineos-lock ;;
     *"Log out") exec hyprctl dispatch 'hl.dsp.exit()' ;;
     *Suspend)   exec systemctl suspend ;;
     *Reboot)    exec systemctl reboot ;;
