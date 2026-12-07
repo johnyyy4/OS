@@ -6,6 +6,8 @@
 This is an early development build. Hyprland starts automatically on tty1;
 if it fails you land here. Start it again with [35mstart-hyprland[0m.
 
+The live user is "feline", password "feline" (for the lock screen; sudo needs none).
+
 To install felineOS, open "Install felineOS" in the app menu (Super+Space),
 or run: [35mfelineos-install[0m
 For Wi-Fi, click the network icon in the top bar, or use [35mnmtui[0m here.

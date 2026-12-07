@@ -45,6 +45,13 @@ run() {
         if [[ ! -d /usr/lib/modules/$(uname -r) ]]; then
             echo "A new kernel was installed: restart the computer to use it."
         fi
+        # Arch sometimes publishes a new library before the programs rebuilt for
+        # it (2026-12-07: fuzzel, i.e. every felineOS menu): say so if it happened.
+        echo
+        echo "Checking that every program can still start…"
+        if ! felineos-check-libs; then
+            echo "Your system is fine otherwise. Update again in a few hours to get the fixed packages."
+        fi
     else
         echo
         echo "The update didn't finish (see the messages above)."

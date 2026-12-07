@@ -21,6 +21,8 @@ sudo ./build.sh
 
 `build.sh` first builds our own packages (`packages/*`) into a local repo in `repo/`, then builds the ISO with them. The ISO ends up in `out/`.
 
+Last, it checks that every program in the ISO can start (`felineos-check-libs`). Arch sometimes publishes a new library a little before the programs rebuilt for it; an ISO built in that window has programs that can't start (on 2026-12-07 that was fuzzel, so every felineOS menu was dead). Such an ISO is renamed to `*.iso.broken`: wait a few hours and build again.
+
 ## Installing
 Boot the live USB, connect to the internet (network icon in the bar), then open **Install felineOS** from the app menu (Super+Space). The installer asks how to install, then for a disk, keyboard layout, timezone, computer name and user:
 
@@ -41,7 +43,7 @@ Not supported yet: disk encryption, Secure Boot (turn it off in the firmware set
 
 ## felineOS packages
 Everything felineOS-specific is shipped as normal pacman packages, so installed systems get fixes through `pacman -Syu`:
-- `felineos-desktop`: Hyprland and desktop apps, the felineOS tools (`felineos-settings`, `-wifi`, `-power`, `-powermode`, `-lock`, `-theme`, `-wallpaper`, `-update`), color themes, lock screen and idle settings, defaults in `/usr/share/felineos/config` and `/etc/xdg/kitty`, wallpapers. We never overwrite files owned by other packages.
+- `felineos-desktop`: Hyprland and desktop apps, the felineOS tools (`felineos-settings`, `-wifi`, `-power`, `-powermode`, `-lock`, `-theme`, `-wallpaper`, `-update`, `-menu`, `-check-libs`), color themes, lock screen and idle settings, defaults in `/usr/share/felineos/config` and `/etc/xdg/kitty`, wallpapers. We never overwrite files owned by other packages.
 - `felineos-gaming`: Steam, gamescope, MangoHud, GameMode, Mesa and Vulkan drivers for AMD and Intel.
 - `felineos-keyring`: the team's public signing keys (from `keyring/`), so pacman can verify the `[felineos]` repo. Also ships `/etc/pacman.d/felineos-mirrorlist`.
 
@@ -80,7 +82,7 @@ Boot the ISO in QEMU/virt-manager with **UEFI, Secure Boot off**. archiso images
 Hyprland needs 3D acceleration: use a **Virtio** video device with **3D acceleration** on, and Spice display with **OpenGL** on.
 To test dual boot, install Windows 11 in a UEFI VM first (no TPM needed if you bypass its checks), shrink C:, then install felineOS "next to Windows".
 
-The live system logs in as user `feline` (no password, passwordless sudo) and starts Hyprland.
+The live system logs in as user `feline` (password `feline`, shown on the lock screen; sudo needs no password) and starts Hyprland. It has a password because hyprlock hangs on accounts without one.
 In the background it guesses the timezone from your public IP (ipapi.co, fallback ip-api.com), retrying for 5 minutes so you have time to join Wi-Fi; offline it stays on UTC.
 
 ## Display
@@ -104,7 +106,9 @@ There is no desktop right-click menu (Hyprland has no desktop to click). Setting
 | Power mode | power saver / balanced / performance |
 | Power | lock / log out / suspend / reboot / shut down |
 
-**Updates:** the pacman icon in the bar shows how many updates are waiting (checked hourly, right-click to check now). Click it to update everything (Arch and felineOS packages) in a terminal: type your password when asked. From a terminal: `sudo pacman -Syu`.
+**Updates:** the pacman icon in the bar shows how many updates are waiting (checked hourly, right-click to check now). Click it to update everything (Arch and felineOS packages) in a terminal: type your password when asked. From a terminal: `sudo pacman -Syu`. Afterwards it checks that every program can still start (`felineos-check-libs`) and tells you if Arch is halfway through an update (then update again a few hours later).
+
+**Menus:** every felineOS menu (apps, Settings, Power, Wi-Fi...) is fuzzel, started through `felineos-menu`. If fuzzel can't start, you get a notification saying so instead of nothing happening.
 
 **Games:** fullscreen games get direct scanout (lower input lag) and VRR/FreeSync. If a fullscreen game flickers, add `hl.config({ render = { direct_scanout = 0 } })` to your `~/.config/hypr/hyprland.lua`.
 
@@ -114,7 +118,7 @@ Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default t
 | Keys | Action |
 |---|---|
 | Super + Enter | Terminal (kitty) |
-| Super + Space | App launcher (fuzzel) |
+| Super + Space or Super + A | App launcher (fuzzel) |
 | Super + Q | Close window |
 | Super + E | File manager (Thunar) |
 | Super + G | Steam |
@@ -124,7 +128,7 @@ Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default t
 | Super + 1–0 | Switch workspace |
 | Super + Shift + 1–0 | Move window to workspace |
 | Print | Screenshot a region to clipboard |
-| Super + L | Lock screen |
+| Super + L | Lock screen (if it ever hangs: Ctrl+Alt+F2, log in, run `felineos-lock --restart`, then Ctrl+Alt+F1) |
 | Super + Shift + E | Power menu (lock, log out, suspend, reboot, shut down) |
 
 ## Layout

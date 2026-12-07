@@ -13,8 +13,8 @@ notify() {
     notify-send -a "Wi-Fi" -p ${id:+-r "$id"} "$@" >"$NID_FILE" 2>/dev/null || true
 }
 
-# fuzzel in dmenu mode; returns non-zero when the user presses Esc.
-menu() { fuzzel --dmenu --minimal-lines "$@"; }
+# fuzzel (via felineos-menu) in dmenu mode; returns non-zero when the user presses Esc.
+menu() { felineos-menu --dmenu --minimal-lines "$@"; }
 
 # Prints the UUIDs of saved Wi-Fi profiles for SSID $1.
 saved_profiles() {

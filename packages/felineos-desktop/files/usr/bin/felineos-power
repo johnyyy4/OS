@@ -5,7 +5,7 @@ set -uo pipefail
 
 items=("󰌾  Lock" "󰍃  Log out" "󰤄  Suspend" "󰜉  Reboot" "󰐥  Shut down")
 
-choice=$(printf '%s\n' "${items[@]}" | fuzzel --dmenu --minimal-lines --prompt "Power  ") || exit 0
+choice=$(printf '%s\n' "${items[@]}" | felineos-menu --dmenu --minimal-lines --prompt "Power  ") || exit 0
 case $choice in
     *Lock)      exec felineos-lock ;;
     *"Log out") exec hyprctl dispatch 'hl.dsp.exit()' ;;

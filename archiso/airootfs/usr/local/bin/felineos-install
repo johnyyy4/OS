@@ -195,8 +195,20 @@ HOSTNAME_=$(ask --inputbox "Computer name (hostname):" 10 60 "felineos") || exit
 
 while :; do
     USERNAME=$(ask --inputbox "Your user name (lowercase, e.g. 'alex'):" 10 60) || exit 0
-    [[ $USERNAME =~ ^[a-z_][a-z0-9_-]{0,31}$ && $USERNAME != root ]] && break
-    ask --msgbox "'$USERNAME' isn't a valid user name.\nUse lowercase letters, digits, '-' and '_', starting with a letter." 10 60
+    if [[ ! $USERNAME =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+        ask --msgbox "'$USERNAME' isn't a valid user name.\nUse lowercase letters, digits, '-' and '_', starting with a letter." 10 60
+        continue
+    fi
+    # Names the system uses itself: system users that exist here on the live USB
+    # (UID outside 1000-59999, e.g. root, http, nobody=65534), plus those that only the installed
+    # system gets (greetd's "greeter", git's "git"). useradd would fail on them,
+    # after the disk was already partitioned.
+    uid=$(getent passwd "$USERNAME" | cut -d: -f3 || true)   # not found: getent fails
+    if [[ $USERNAME =~ ^(greeter|git)$ ]] || { [[ -n $uid ]] && (( uid < 1000 || uid >= 60000 )); }; then
+        ask --msgbox "'$USERNAME' is a name the system uses itself. Please pick another one." 8 60
+        continue
+    fi
+    break
 done
 FULLNAME=$(ask --inputbox "Your full name (optional):" 10 60) || exit 0
 FULLNAME=$(printf '%s' "$FULLNAME" | tr -d '"$`\\:')  # goes into /etc/passwd and a script
@@ -337,6 +349,18 @@ pacstrap -K -C "$PACCONF" "$MNT" "${TARGET_PACKAGES[@]}" 2>&1 | tee -a "$LOG" \
 # The installed system gets the same repos.
 cp "$PACCONF" "$MNT/etc/pacman.conf"
 
+# Can every installed program start? If Arch is in the middle of a library update
+# (2026-12-07: fuzzel, i.e. every felineOS menu, was built for an older resvg),
+# the system still works; the user just has to update later. Told at the end.
+BROKEN_LIBS=""
+if [[ -f $MNT/usr/bin/felineos-check-libs ]] && command -v python3 >/dev/null; then
+    log "Checking that every program can start"
+    if ! libs_out=$(python3 -I "$MNT/usr/bin/felineos-check-libs" "$MNT" 2>&1); then
+        echo "$libs_out" >>"$LOG"
+        BROKEN_LIBS=$(grep '^  /' <<<"$libs_out" | sed 's/^  //' | head -n 5 || true)
+    fi
+fi
+
 # --- 5. configuration ----------------------------------------------------------
 log "Configuring the system"
 genfstab -U "$MNT" >> "$MNT/etc/fstab"
@@ -460,6 +484,9 @@ trap - EXIT
 
 if [[ $MODE == alongside ]]; then
     ask --msgbox "felineOS is installed next to your other OS!\n\nAt every start you'll see the felineOS boot menu: Windows is listed there too (if it's missing, run 'sudo grub-mkconfig -o /boot/grub/grub.cfg' in felineOS).\n\nIf Windows shows the wrong time afterwards: Linux keeps the hardware clock in UTC, Windows in local time. Fix it in Windows by running this in an admin terminal:\n\nreg add HKLM\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation /v RealTimeIsUniversal /d 1 /t REG_DWORD /f" 22 78
+fi
+if [[ -n $BROKEN_LIBS ]]; then
+    ask --msgbox "Good to know: Arch Linux is in the middle of an update, and these programs can't start yet:\n\n$BROKEN_LIBS\n\nThis fixes itself: in a few hours, click the update button in the top bar (or run 'sudo pacman -Syu')." 20 78 || true
 fi
 if ask --yesno "felineOS is installed!\n\nRemove the USB stick when the screen goes dark, then log in as '$USERNAME'.\n\nReboot now?" 13 60; then
     systemctl reboot

@@ -56,7 +56,7 @@ local theme = dofile(themeFile("hypr/colors.lua"))
 
 local terminal    = "kitty"
 local fileManager = "thunar"
-local menu        = "fuzzel"
+local menu        = "felineos-menu"   -- fuzzel, with an error message if it can't start
 local browser     = "firefox"
 
 
@@ -176,6 +176,9 @@ hl.config({
         disable_hyprland_logo   = true,
         -- Uses VRR/FreeSync only for fullscreen apps (games), avoiding flicker on the desktop.
         vrr                     = 2,
+        -- If the lock screen ever hangs or crashes, a new one may take over (the
+        -- screen stays locked): Ctrl+Alt+F2, log in, run `felineos-lock --restart`.
+        allow_session_lock_restore = true,
     },
 })
 
@@ -235,6 +238,7 @@ hl.bind(mainMod .. " + L", hl.dsp.exec_cmd("felineos-lock"))
 hl.bind(mainMod .. " + E", hl.dsp.exec_cmd(fileManager))
 hl.bind(mainMod .. " + V", hl.dsp.window.float({ action = "toggle" }))
 hl.bind(mainMod .. " + Space", hl.dsp.exec_cmd(menu))
+hl.bind(mainMod .. " + A", hl.dsp.exec_cmd(menu))       -- apps, like Super+Space
 hl.bind(mainMod .. " + G", hl.dsp.exec_cmd("steam"))
 hl.bind(mainMod .. " + B", hl.dsp.exec_cmd(browser))
 hl.bind(mainMod .. " + I", hl.dsp.exec_cmd("felineos-settings"))

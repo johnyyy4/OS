@@ -15,7 +15,7 @@
     "custom/cat": {
         "format": "=^.^=",
         "tooltip-format": "Click: apps\nRight-click: settings",
-        "on-click": "fuzzel",
+        "on-click": "felineos-menu",
         "on-click-right": "felineos-settings"
     },
     // Click and scroll switch workspaces (built in, works with Hyprland's Lua dispatchers).

@@ -176,7 +176,7 @@ from_color() {
 ask_color() {
     local idx out
     idx=$(printf '%s\n' "󰏘  Color wheel…" "󰈊  Pick from the screen…" "󰌌  Type a hex code…" \
-        | fuzzel --dmenu --minimal-lines --index --prompt "Pick a color  ") || return 1
+        | felineos-menu --dmenu --minimal-lines --index --prompt "Pick a color  ") || return 1
     case $idx in
         0)  out=$(zenity --color-selection --title "felineOS accent color" --color "#$(accent_now)" 2>/dev/null) || return 1
             # zenity prints rgb(R,G,B) or rgba(R,G,B,A)
@@ -186,7 +186,7 @@ ask_color() {
             out=$(hyprpicker --format hex 2>/dev/null) || return 1
             [[ $out =~ \#?([0-9a-fA-F]{6}) ]] || return 1
             echo "${BASH_REMATCH[1]}" ;;
-        2)  out=$(fuzzel --dmenu --prompt-only "Hex color (e.g. ff8c42)  " </dev/null) || return 1
+        2)  out=$(felineos-menu --dmenu --prompt-only "Hex color (e.g. ff8c42)  " </dev/null) || return 1
             out=${out//[[:space:]]/}
             out=${out#\#}
             [[ $out =~ ^[0-9a-fA-F]{6}$ ]] || { notify-send -a felineOS "Colors" "'$out' isn't a hex color like ff8c42."; return 1; }
@@ -287,7 +287,7 @@ cmd_menu() {
     done
     if [[ $cur == Wallpaper ]]; then labels+=("󰸉  From the wallpaper  (current)"); else labels+=("󰸉  From the wallpaper"); fi
     if [[ $cur == "Custom #"* ]]; then labels+=("󰴱  Pick a color…  (current: ${cur#Custom })"); else labels+=("󰴱  Pick a color…"); fi
-    idx=$(printf '%s\n' "${labels[@]}" | fuzzel --dmenu --minimal-lines --index --prompt "Colors  ") || exit 0
+    idx=$(printf '%s\n' "${labels[@]}" | felineos-menu --dmenu --minimal-lines --index --prompt "Colors  ") || exit 0
     [[ $idx =~ ^[0-9]+$ ]] || exit 0
     if (( idx == ${#files[@]} )); then
         from_wallpaper

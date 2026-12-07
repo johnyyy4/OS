@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""felineos-check-libs: find programs whose shared libraries are missing.
+
+Usage: felineos-check-libs [ROOT]
+
+ROOT is a system to check: / (the default), a system mounted elsewhere (the
+installer checks /mnt), or archiso's work/x86_64/airootfs. Every ELF file under
+usr/ and opt/ is checked: each library it needs (DT_NEEDED) must be found the
+way the dynamic linker would look for it (RPATH/RUNPATH, ld.so.conf, the
+default directories), with the right ELF class (32/64-bit).
+
+Why: Arch is a rolling release. If packages are installed while a library update
+is only half published (e.g. resvg moved to libresvg.so.0.51 but fuzzel was still
+built against .0.50), a program can't start. On 2026-12-07 that broke every
+felineOS menu on the live USB. Used by build.sh (refuses such an ISO), the
+installer and the update button (both warn).
+
+Only real breakage fails the check: a needed library that is missing while
+another version of it is installed. Libraries of optional features that
+aren't installed at all (pacman optdepends) are normal and only counted.
+
+Exit status: 0 = all good, 1 = a program is broken (listed on stdout).
+Only the Python standard library is used (build hosts may not have pyelftools).
+"""
+import glob
+import os
+import stat
+import struct
+import sys
+
+PT_LOAD, PT_DYNAMIC, PT_INTERP = 1, 2, 3
+DT_NULL, DT_NEEDED, DT_STRTAB, DT_RPATH, DT_RUNPATH = 0, 1, 5, 15, 29
+
+
+def resolve(root, path, depth=0):
+    """Resolve PATH (absolute, inside ROOT) following symlinks without leaving ROOT.
+    Returns the real path on the host, or None if it doesn't exist."""
+    if depth > 40:
+        return None
+    parts = [p for p in path.split("/") if p not in ("", ".")]
+    cur = root
+    for i, part in enumerate(parts):
+        if part == "..":
+            cur = os.path.dirname(cur) if cur != root else root
+            continue
+        nxt = os.path.join(cur, part)
+        try:
+            st = os.lstat(nxt)
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(nxt)
+            rest = "/".join(parts[i + 1:])
+            if target.startswith("/"):
+                new = target
+            else:
+                new = os.path.join("/" + os.path.relpath(cur, root), target)
+            return resolve(root, os.path.normpath(new + ("/" + rest if rest else "")), depth + 1)
+        cur = nxt
+    return cur if os.path.exists(cur) else None
+
+
+def parse_elf(path):
+    """Return (elf_class, machine, needed, rpath, runpath) or None if not a dynamic ELF."""
+    try:
+        with open(path, "rb") as f:
+            ident = f.read(16)
+            if len(ident) < 16 or ident[:4] != b"\x7fELF":
+                return None
+            cls, data = ident[4], ident[5]
+            if data != 1:  # big endian: not ours
+                return None
+            if cls == 2:
+                hdr = f.read(48)
+                (_type, machine, _ver, _entry, phoff, _shoff, _flags, _ehsize,
+                 phentsize, phnum, _shentsize, _shnum, _shstrndx) = struct.unpack("<HHIQQQIHHHHHH", hdr)
+                phfmt, dynfmt = "<IIQQQQQQ", "<qQ"
+            elif cls == 1:
+                hdr = f.read(36)
+                (_type, machine, _ver, _entry, phoff, _shoff, _flags, _ehsize,
+                 phentsize, phnum, _shentsize, _shnum, _shstrndx) = struct.unpack("<HHIIIIIHHHHHH", hdr)
+                phfmt, dynfmt = "<IIIIIIII", "<iI"
+            else:
+                return None
+            loads, dyn = [], None
+            for i in range(phnum):
+                f.seek(phoff + i * phentsize)
+                raw = f.read(struct.calcsize(phfmt))
+                if len(raw) < struct.calcsize(phfmt):
+                    return None
+                if cls == 2:
+                    p_type, _pflags, p_offset, p_vaddr, _paddr, p_filesz, _memsz, _align = struct.unpack(phfmt, raw)
+                else:
+                    p_type, p_offset, p_vaddr, _paddr, p_filesz, _memsz, _pflags, _align = struct.unpack(phfmt, raw)
+                if p_type == PT_LOAD:
+                    loads.append((p_vaddr, p_offset, p_filesz))
+                elif p_type == PT_DYNAMIC:
+                    dyn = (p_offset, p_filesz)
+            if dyn is None:
+                return None  # static, or not a program/library
+            f.seek(dyn[0])
+            entries = []
+            size = struct.calcsize(dynfmt)
+            for _ in range(dyn[1] // size):
+                tag, val = struct.unpack(dynfmt, f.read(size))
+                if tag == DT_NULL:
+                    break
+                entries.append((tag, val))
+            strtab = next((v for t, v in entries if t == DT_STRTAB), None)
+            if strtab is None:
+                return None
+            stroff = None
+            for vaddr, off, filesz in loads:
+                if vaddr <= strtab < vaddr + filesz:
+                    stroff = off + (strtab - vaddr)
+                    break
+            if stroff is None:
+                return None
+
+            def string(o):
+                f.seek(stroff + o)
+                buf = b""
+                while True:
+                    chunk = f.read(256)
+                    if not chunk:
+                        break
+                    if b"\0" in chunk:
+                        buf += chunk[:chunk.index(b"\0")]
+                        break
+                    buf += chunk
+                return buf.decode("utf-8", "replace")
+
+            needed = [string(v) for t, v in entries if t == DT_NEEDED]
+            rpath = [string(v) for t, v in entries if t == DT_RPATH]
+            runpath = [string(v) for t, v in entries if t == DT_RUNPATH]
+            return cls, machine, needed, rpath, runpath
+    except (OSError, struct.error):
+        return None
+
+
+def ld_conf_dirs(root):
+    """Directories from /etc/ld.so.conf (and its includes)."""
+    dirs = []
+
+    def read(path):
+        real = resolve(root, path)
+        if not real or not os.path.isfile(real):
+            return
+        with open(real, errors="replace") as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                if line.startswith("include"):
+                    pattern = line.split(None, 1)[1]
+                    for inc in sorted(glob.glob(root + pattern)):
+                        read("/" + os.path.relpath(inc, root))
+                else:
+                    dirs.append(line)
+    read("/etc/ld.so.conf")
+    return dirs
+
+
+def resolve_inside(root, path):
+    """Like resolve(), but the result as a path inside ROOT ("/usr/lib/...")."""
+    real = resolve(root, path)
+    return "/" + os.path.relpath(real, root) if real else path
+
+
+def load_pacman_db(root):
+    """Files, dependencies and provides of the installed packages, or None."""
+    local = os.path.join(root, "var/lib/pacman/local")
+    if not os.path.isdir(local):
+        return None
+    owner, depends, provider = {}, {}, {}
+
+    def strip(dep):  # "libfcft.so=4-64" -> "libfcft.so", "glibc>=2.40" -> "glibc"
+        for op in (">=", "<=", "=", "<", ">"):
+            dep = dep.split(op, 1)[0]
+        return dep.strip()
+
+    for entry in os.listdir(local):
+        pkgdir = os.path.join(local, entry)
+        try:
+            with open(os.path.join(pkgdir, "desc"), errors="replace") as f:
+                sections, key = {}, None
+                for line in f.read().splitlines():
+                    if line.startswith("%") and line.endswith("%"):
+                        key = line.strip("%")
+                        sections[key] = []
+                    elif line and key:
+                        sections[key].append(line)
+            with open(os.path.join(pkgdir, "files"), errors="replace") as f:
+                files = [l for l in f.read().splitlines() if l and not l.startswith("%")]
+        except OSError:
+            continue
+        name = sections.get("NAME", [None])[0]
+        if not name:
+            continue
+        depends[name] = {strip(d) for d in sections.get("DEPENDS", [])}
+        provider.setdefault(name, name)
+        for prov in sections.get("PROVIDES", []):
+            provider.setdefault(strip(prov), name)
+        for fpath in files:
+            if not fpath.endswith("/"):
+                owner["/" + fpath] = name
+    return {"owner": owner, "depends": depends, "provider": provider}
+
+
+def main():
+    if len(sys.argv) > 2 or sys.argv[1:] in (["-h"], ["--help"]):
+        sys.exit(__doc__)
+    root = os.path.abspath(sys.argv[1] if len(sys.argv) == 2 else "/")
+    if not os.path.isdir(os.path.join(root, "usr")):
+        sys.exit(f"felineos-check-libs: {root} doesn't look like a system (no usr/)")
+    conf_dirs = ld_conf_dirs(root)
+    default_dirs = ["/usr/lib", "/lib", "/usr/lib64", "/lib64"]
+    cache = {}  # (dir, name, class, machine) -> bool
+
+    def find(name, dirs, cls, machine):
+        for d in dirs:
+            key = (d, name, cls, machine)
+            if key not in cache:
+                real = resolve(root, os.path.join(d, name))
+                ok = False
+                if real and os.path.isfile(real):
+                    info = parse_elf(real)
+                    ok = info is not None and info[0] == cls and info[1] == machine
+                cache[key] = ok
+            if cache[key]:
+                return True
+        return False
+
+    problems = {}
+    checked = 0
+    for top in ("usr", "opt"):
+        for dirpath, dirnames, filenames in os.walk(os.path.join(root, top)):
+            for fn in filenames:
+                full = os.path.join(dirpath, fn)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_size < 64:
+                    continue
+                info = parse_elf(full)
+                if info is None:
+                    continue
+                cls, machine, needed, rpath, runpath = info
+                checked += 1
+                inside = "/" + os.path.relpath(full, root)
+                origin = os.path.dirname(inside)
+                lib = "lib32" if cls == 1 else "lib"
+
+                def expand(paths):
+                    out = []
+                    for p in paths:
+                        for d in p.split(":"):
+                            d = d.replace("${ORIGIN}", origin).replace("$ORIGIN", origin)
+                            d = d.replace("${LIB}", lib).replace("$LIB", lib)
+                            if d:
+                                out.append(os.path.normpath(d) if d.startswith("/") else os.path.normpath(os.path.join(origin, d)))
+                    return out
+
+                search = expand(runpath) if runpath else expand(rpath)
+                search += conf_dirs + default_dirs
+                # Plugins and bundled libraries (Steam, Firefox, Electron apps...) are
+                # loaded by their own program with its RPATH or LD_LIBRARY_PATH: also
+                # accept a library next to them or one or two levels up.
+                if not (origin in ("/usr/bin", "/usr/lib", "/usr/lib32")):
+                    search += [origin, os.path.dirname(origin), os.path.dirname(os.path.dirname(origin))]
+                missing = []
+                for name in needed:
+                    if "/" in name:
+                        real = resolve(root, name if name.startswith("/") else os.path.join(origin, name))
+                        if not real:
+                            missing.append(name)
+                    elif not find(name, search, cls, machine):
+                        missing.append(name)
+                if missing:
+                    problems[inside] = (cls, machine, search, missing)
+
+    # A missing library whose other version IS installed (libresvg.so.0.50 needed,
+    # libresvg.so.0.51 there) is a half-finished update: that program is broken.
+    # One that isn't installed in any version belongs to an optional feature
+    # (pacman "optdepends", e.g. pinentry-qt's KDE parts): normal on Arch.
+    def other_version(name, dirs, cls, machine):
+        if ".so" not in name:
+            return None
+        base = name[:name.index(".so") + 3]
+        for d in dirs:
+            real_dir = resolve(root, d)
+            if not real_dir or not os.path.isdir(real_dir):
+                continue
+            # Versioned names first (libresvg.so.0.51 rather than libresvg.so).
+            for cand in sorted(os.listdir(real_dir), key=lambda c: (c == base, c)):
+                if cand != name and (cand == base or cand.startswith(base + ".")):
+                    info = parse_elf(resolve(root, os.path.join(d, cand)) or "")
+                    if info is not None and info[0] == cls and info[1] == machine:
+                        return os.path.join(d, cand)
+        return None
+
+    # With pacman's database, only count it when the program's package really
+    # depends on the package with the other version (fuzzel -> resvg). That
+    # skips optional plugins built for an old library, e.g. NVIDIA's OpenSSL 1.1
+    # module next to its OpenSSL 3 one.
+    pkgdb = load_pacman_db(root)
+
+    def depends_on(path, other):
+        if pkgdb is None:
+            return True  # no database: report anything that looks like a mismatch
+        owner, owner_of_other = pkgdb["owner"].get(path), pkgdb["owner"].get(other)
+        if owner is None or owner_of_other is None:
+            return True
+        if owner == owner_of_other:
+            return True
+        return any(pkgdb["provider"].get(dep) == owner_of_other or dep == owner_of_other
+                   for dep in pkgdb["depends"].get(owner, ()))
+
+    broken, optional = [], 0
+    for path in sorted(problems):
+        cls, machine, dirs, names = problems[path]
+        for name in names:
+            other = other_version(name, dirs, cls, machine)
+            if other and depends_on(path, resolve_inside(root, other)):
+                pkg = pkgdb["owner"].get(path) if pkgdb else None
+                broken.append(f"  {path}{f' ({pkg})' if pkg else ''} needs {name}, but only {other} is installed")
+            else:
+                optional += 1
+    if broken:
+        print(f"felineos-check-libs: {len(broken)} broken (a library was updated, the program wasn't rebuilt for it yet):")
+        print("\n".join(broken))
+        print("Arch is in the middle of updating these; the fixed packages usually follow within hours. Update again later.")
+        return 1
+    # (optional: libraries of optional features that aren't installed; normal.)
+    print(f"felineos-check-libs: OK, every program can start ({checked} programs and libraries checked)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

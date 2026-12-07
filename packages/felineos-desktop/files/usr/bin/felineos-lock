@@ -2,16 +2,44 @@
 # felineos-lock: lock the screen with hyprlock, using ~/.config/hypr/hyprlock.conf
 # if the user has one, otherwise the felineOS lock screen in the current theme.
 # Used by Super+L, the power menu and hypridle (lock_cmd).
+#
+# felineos-lock --restart: if the lock screen hangs, switch to a text console
+# (Ctrl+Alt+F2), log in and run this: it replaces the stuck lock screen with a
+# new one (still locked; Hyprland's allow_session_lock_restore permits it). Then
+# Ctrl+Alt+F1 and type your password.
+if [[ ${1:-} == --restart ]]; then
+    pkill -KILL -x -u "$(id -u)" hyprlock && sleep 1
+    # A lock screen started while this text console is showing never comes up
+    # (tested 2026-12-07): wait in the background until the user switches back
+    # to the desktop, then lock again (gives up waiting after 5 minutes).
+    here=$(cat /sys/class/tty/tty0/active 2>/dev/null)
+    setsid -f bash -c '
+        for _ in {1..600}; do
+            [[ $(cat /sys/class/tty/tty0/active 2>/dev/null) != "$1" ]] && break
+            sleep 0.5
+        done
+        sleep 1
+        hyprctl -i 0 dispatch "hl.dsp.exec_cmd(\"felineos-lock\")"' _ "$here" >/dev/null 2>&1 </dev/null
+    echo "Now go back to the desktop (Ctrl+Alt+F1): a new lock screen comes up, type your password there."
+    exit 0
+fi
 pidof hyprlock >/dev/null && exit 0
 if [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hyprlock.conf ]]; then
     exec hyprlock "$@"
 fi
 conf=$(felineos-theme path hypr/hyprlock.conf)
 # The theme's lock screen shows the felineOS wallpaper: swap in the user's.
+# On the live USB the password field says what the password is ("feline").
 wallpaper=$(felineos-wallpaper path)
-if [[ $wallpaper != /usr/share/backgrounds/felineos/black-cat.png && -n ${XDG_RUNTIME_DIR:-} ]]; then
+live=0
+[[ -d /run/archiso ]] && live=1
+if [[ ($wallpaper != /usr/share/backgrounds/felineos/black-cat.png || $live == 1) && -n ${XDG_RUNTIME_DIR:-} ]]; then
     tmp=$XDG_RUNTIME_DIR/felineos-hyprlock.conf
-    WP=$wallpaper awk '/^[[:space:]]*path = \/usr\/share\/backgrounds\/felineos\/black-cat\.png$/ {
-        print substr($0, 1, index($0, "path") - 1) "path = " ENVIRON["WP"]; next } 1' "$conf" > "$tmp" && conf=$tmp
+    WP=$wallpaper LIVE=$live awk '
+        /^[[:space:]]*path = \/usr\/share\/backgrounds\/felineos\/black-cat\.png$/ {
+            print substr($0, 1, index($0, "path") - 1) "path = " ENVIRON["WP"]; next }
+        ENVIRON["LIVE"] == 1 && /^[[:space:]]*placeholder_text = / {
+            print substr($0, 1, index($0, "placeholder_text") - 1) "placeholder_text = <i>password: feline</i>"; next }
+        1' "$conf" > "$tmp" && conf=$tmp
 fi
 exec hyprlock -c "$conf" "$@"

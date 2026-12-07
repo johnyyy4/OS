@@ -9,7 +9,10 @@ Type=oneshot
 RemainAfterExit=yes
 # -m copies /etc/skel, so the live session gets the same defaults an installed system will.
 ExecStart=/usr/bin/useradd -m -G wheel,video,audio,input,gamemode -s /bin/bash -c "felineOS live" feline
-ExecStart=/usr/bin/passwd -d feline
+# Password "feline" (shown on the lock screen). Not empty: hyprlock hangs forever
+# on an account without a password (PAM says yes before it asks, and the unlock
+# gets lost), which froze the live session at the first Super+L.
+ExecStart=/bin/sh -c 'echo feline:feline | /usr/bin/chpasswd'
 
 [Install]
 WantedBy=multi-user.target

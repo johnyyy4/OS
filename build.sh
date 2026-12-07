@@ -6,6 +6,9 @@
 #   1. Build our packages (packages/*) as your normal user into a local repo (./repo)
 #   2. Make a copy of the archiso profile that points at that repo
 #   3. Run mkarchiso
+#   4. Check that every program in the ISO can start (felineos-check-libs): Arch
+#      is a rolling release, and an ISO built while a library update is only half
+#      published ships broken programs (2026-12-07: fuzzel, i.e. every menu).
 set -euo pipefail
 
 cd "$(dirname "$(readlink -f "$0")")"
@@ -19,8 +22,8 @@ if [[ -z ${SUDO_USER:-} || $SUDO_USER == root ]]; then
     echo "Run this with sudo from your normal user (makepkg refuses to run as root)." >&2
     exit 1
 fi
-for cmd in mkarchiso makepkg repo-add; do
-    command -v "$cmd" >/dev/null || { echo "Missing $cmd. Install: sudo pacman -S archiso base-devel" >&2; exit 1; }
+for cmd in mkarchiso makepkg repo-add python3; do
+    command -v "$cmd" >/dev/null || { echo "Missing $cmd. Install: sudo pacman -S archiso base-devel python" >&2; exit 1; }
 done
 
 as_user() { sudo -u "$SUDO_USER" -- "$@"; }
@@ -47,10 +50,24 @@ sed -i "s|@FELINEOS_REPO@|$REPO|" "$PROFILE/pacman.conf"
 rm -rf work
 mkdir -p out
 mkarchiso -v -w work -o out "$PROFILE"
+iso=$(ls -t out/*.iso | head -n 1)   # the one just built
+
+# --- 4. Can every program start? ----------------------------------------------
+echo "==> Checking the shared libraries of every program in the ISO"
+if ! python3 -I packages/felineos-desktop/files/usr/bin/felineos-check-libs work/x86_64/airootfs; then
+    mv "$iso" "$iso.broken"
+    rm -rf work "$ROOT/build"
+    chown -R "$SUDO_UID:$SUDO_GID" out repo
+    echo >&2
+    echo "NOT USABLE: programs in this ISO can't start (see above), so it was renamed to" >&2
+    echo "  $iso.broken" >&2
+    echo "Don't write it to a USB stick. Arch fixes these within hours: build again later." >&2
+    exit 1
+fi
 
 # Drop the multi-GB work dir and hand the results back to the user who ran sudo.
 rm -rf work "$ROOT/build"
 chown -R "$SUDO_UID:$SUDO_GID" out repo
 echo
 echo "Done. ISO:"
-ls -lh out/*.iso
+ls -lh "$iso"

@@ -24,7 +24,7 @@ for item in "${items[@]}"; do
     labels+=("$label")
 done
 
-idx=$(printf '%s\n' "${labels[@]}" | fuzzel --dmenu --minimal-lines --index --prompt "Power mode  ") || exit 0
+idx=$(printf '%s\n' "${labels[@]}" | felineos-menu --dmenu --minimal-lines --index --prompt "Power mode  ") || exit 0
 [[ $idx =~ ^[0-9]+$ ]] && (( idx < ${#items[@]} )) || exit 0
 profile=${items[idx]%%|*}
 if powerprofilesctl set "$profile"; then

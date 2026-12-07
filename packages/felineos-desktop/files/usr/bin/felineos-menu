@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# felineos-menu: run fuzzel, the program behind every felineOS menu (the app
+# launcher, Settings, Power, Wi-Fi, Colors, Wallpaper, ...). Arguments go to
+# fuzzel unchanged; without any it's the app launcher (Super+Space, Super+A).
+#
+# If fuzzel can't start at all, it says so in a notification instead of the
+# menu silently not opening. That happened on 2026-12-07: an Arch update left
+# fuzzel without a library it needs, and every menu and bar button looked dead.
+err=$(mktemp -t felineos-menu.XXXXXX 2>/dev/null) || exec fuzzel "$@"
+fuzzel "$@" 2>"$err"
+rc=$?
+# 127: fuzzel or one of its libraries is missing; 126: it can't be run.
+if (( rc == 126 || rc == 127 )); then
+    # The fix first: long notifications get cut off at the bottom.
+    notify-send -a felineOS -u critical "Menus can't open" \
+        "The menu program (fuzzel) doesn't start. An update usually fixes it: Super+Enter, then: sudo pacman -Syu
+$(head -c 300 "$err")" 2>/dev/null
+fi
+cat "$err" >&2
+rm -f "$err"
+exit "$rc"

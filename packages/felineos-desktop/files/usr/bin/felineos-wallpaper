@@ -97,7 +97,7 @@ cmd_menu() {
         if [[ $f == "$SYSTEM_DIR"/* ]]; then label="${f##*/}  (felineOS)"; else label=${f/#$HOME/\~}; fi
         if [[ $f == "$cur" ]]; then labels+=("󰸉  $label  (current)"); else labels+=("󰸉  $label"); fi
     done < <(menu_files)
-    idx=$(printf '%s\n' "${labels[@]}" | fuzzel --dmenu --index --prompt "Wallpaper  ") || exit 0
+    idx=$(printf '%s\n' "${labels[@]}" | felineos-menu --dmenu --index --prompt "Wallpaper  ") || exit 0
     [[ $idx =~ ^[0-9]+$ ]] && (( idx <= ${#files[@]} )) || exit 0
     if (( idx == 0 )); then
         pick=$(choose_file) || exit 0
@@ -110,7 +110,7 @@ cmd_menu() {
     # Offer to match the colors (unless they already follow the wallpaper).
     [[ $(felineos-theme current 2>/dev/null) != Wallpaper ]] || exit 0
     idx=$(printf '%s\n' "󰏘  Yes, take the colors from this wallpaper" "󰜺  No, keep the current colors" \
-        | fuzzel --dmenu --minimal-lines --index --prompt "Match colors?  ") || exit 0
+        | felineos-menu --dmenu --minimal-lines --index --prompt "Match colors?  ") || exit 0
     [[ $idx == 0 ]] && felineos-theme from-wallpaper
     exit 0
 }
