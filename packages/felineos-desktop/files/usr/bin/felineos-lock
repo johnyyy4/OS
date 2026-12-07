@@ -6,4 +6,12 @@ pidof hyprlock >/dev/null && exit 0
 if [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hyprlock.conf ]]; then
     exec hyprlock "$@"
 fi
-exec hyprlock -c "$(felineos-theme path hypr/hyprlock.conf)" "$@"
+conf=$(felineos-theme path hypr/hyprlock.conf)
+# The theme's lock screen shows the felineOS wallpaper: swap in the user's.
+wallpaper=$(felineos-wallpaper path)
+if [[ $wallpaper != /usr/share/backgrounds/felineos/black-cat.png && -n ${XDG_RUNTIME_DIR:-} ]]; then
+    tmp=$XDG_RUNTIME_DIR/felineos-hyprlock.conf
+    WP=$wallpaper awk '/^[[:space:]]*path = \/usr\/share\/backgrounds\/felineos\/black-cat\.png$/ {
+        print substr($0, 1, index($0, "path") - 1) "path = " ENVIRON["WP"]; next } 1' "$conf" > "$tmp" && conf=$tmp
+fi
+exec hyprlock -c "$conf" "$@"

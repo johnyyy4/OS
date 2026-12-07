@@ -16,6 +16,9 @@
 #   felineos-theme list             list the themes
 #   felineos-theme current          print the current theme's name
 #   felineos-theme set NAME|FILE    use a theme (a name from `list`, or a .palette file)
+#   felineos-theme from-wallpaper   make a theme from the wallpaper (follows it when it changes)
+#   felineos-theme from-image FILE  make a theme from a picture
+#   felineos-theme from-color HEX   make a theme around one color, e.g. ff8c42
 #   felineos-theme reset            back to the default theme
 #   felineos-theme path REL         print the config file in use, e.g. waybar/style.css
 #   felineos-theme render PALETTE OUTDIR   fill the templates (used by the package build)
@@ -25,6 +28,7 @@ THEMES=/usr/share/felineos/themes
 TEMPLATES=${FELINEOS_THEME_TEMPLATES:-/usr/share/felineos/theme-templates}
 DEFAULT_DIR=/usr/share/felineos/config
 USER_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/theme
+GENERATED=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/generated.palette
 KEYS=(name base surface muted text subtext accent accent2 urgent shadow gtk_accent)
 
 die() { echo "felineos-theme: $*" >&2; exit 1; }
@@ -96,6 +100,102 @@ set_gtk_accent() {
     gsettings set org.gnome.desktop.interface accent-color "$1" 2>/dev/null || true
 }
 
+# Turn matugen's JSON (a Material You scheme, dark) into a felineOS palette.
+# The accent is tone 70 of the primary palette: as bright as the built-in
+# themes' accents (tone 80, Material's own choice, looks washed out on a bar).
+# gtk_accent is the GTK accent nearest in hue (slate if almost grey).
+# A grey source uses the monochrome scheme: its tonal palettes keep a hue, so
+# the accents come from its (grey) roles instead.
+MATUGEN_TO_PALETTE='
+def hex: .dark.color | ltrimstr("#");
+def rgb: [.[0:2], .[2:4], .[4:6]] | map(explode | map(if . >= 97 then . - 87 elif . >= 65 then . - 55 else . - 48 end) | .[0] * 16 + .[1] | . / 255);
+def gtk_accent:
+  rgb as [$r, $g, $b] | ([$r,$g,$b] | max) as $max | ([$r,$g,$b] | min) as $min | ($max - $min) as $d
+  | if $max == 0 or ($d / $max) < 0.18 then "slate"
+    else (if $max == $r then 60 * ((($g - $b) / $d) + 6)
+          elif $max == $g then 60 * ((($b - $r) / $d) + 2)
+          else 60 * ((($r - $g) / $d) + 4) end) % 360
+    | if . < 15 or . >= 345 then "red" elif . < 40 then "orange" elif . < 65 then "yellow"
+      elif . < 160 then "green" elif . < 195 then "teal" elif . < 255 then "blue"
+      elif . < 290 then "purple" else "pink" end
+    end;
+($scheme == "scheme-monochrome") as $mono
+| (if $mono then .colors.primary | hex else .palettes.primary["70"].color | ltrimstr("#") end) as $accent
+| "# Made by felineos-theme from \($source). Run felineos-theme again to change it.",
+  "name=\"\($name)\"",
+  "base=\(.colors.surface | hex)",
+  "surface=\(.colors.surface_container_high | hex)",
+  "muted=\(.colors.outline_variant | hex)",
+  "text=\(.colors.on_surface | hex)",
+  "subtext=\(.colors.on_surface_variant | hex)",
+  "accent=\($accent)",
+  "accent2=\(if $mono then .colors.secondary | hex else .palettes.tertiary["80"].color | ltrimstr("#") end)",
+  "urgent=\(.palettes.error["70"].color | ltrimstr("#"))",
+  "shadow=\(.colors.surface_container_lowest | hex)",
+  "gtk_accent=\($accent | gtk_accent)"
+'
+
+# generate NAME SOURCE-DESCRIPTION SCHEME matugen-args...: write $GENERATED and use it.
+generate() {
+    local name=$1 source=$2 scheme=$3 json
+    shift 3
+    command -v matugen >/dev/null || die "matugen is not installed"
+    json=$(matugen "$@" --type "$scheme" --mode dark --dry-run --json hex 2>/dev/null) \
+        || die "matugen couldn't make colors from $source"
+    mkdir -p "$(dirname "$GENERATED")"
+    jq -r --arg name "$name" --arg source "$source" --arg scheme "$scheme" "$MATUGEN_TO_PALETTE" <<<"$json" > "$GENERATED.tmp" \
+        || die "couldn't read matugen's colors"
+    mv "$GENERATED.tmp" "$GENERATED"
+    cmd_set "$GENERATED"
+}
+
+from_image() {
+    local img lower
+    img=$(realpath -e -- "$1" 2>/dev/null) || die "no such file: $1"
+    lower=${img,,}
+    [[ $lower =~ \.(png|jpe?g|webp)$ ]] || die "$1: not a PNG, JPEG or WebP picture"
+    generate "${2:-Picture}" "$img" scheme-vibrant image "$img" --prefer saturation
+}
+
+from_color() {
+    local hex=${1#\#}
+    [[ $hex =~ ^[0-9a-fA-F]{6}$ ]] || die "a color is 6 hex digits, e.g. ff8c42 (got '$1')"
+    # A grey (or nearly) gets a grey theme; vibrant would invent a color for it.
+    local r=$((16#${hex:0:2})) g=$((16#${hex:2:2})) b=$((16#${hex:4:2})) max min scheme=scheme-vibrant
+    max=$(( r > g ? (r > b ? r : b) : (g > b ? g : b) ))
+    min=$(( r < g ? (r < b ? r : b) : (g < b ? g : b) ))
+    (( max == 0 || (max - min) * 100 / max < 12 )) && scheme=scheme-monochrome
+    generate "Custom #${hex,,}" "#${hex,,}" "$scheme" color hex "${hex,,}"
+}
+
+# Ask for one color: color wheel, eyedropper or typed hex. Prints RRGGBB.
+ask_color() {
+    local idx out
+    idx=$(printf '%s\n' "󰏘  Color wheel…" "󰈊  Pick from the screen…" "󰌌  Type a hex code…" \
+        | fuzzel --dmenu --minimal-lines --index --prompt "Pick a color  ") || return 1
+    case $idx in
+        0)  out=$(zenity --color-selection --title "felineOS accent color" --color "#$(accent_now)" 2>/dev/null) || return 1
+            # zenity prints rgb(R,G,B) or rgba(R,G,B,A)
+            [[ $out =~ ^rgba?\(([0-9]+),([0-9]+),([0-9]+) ]] || return 1
+            printf '%02x%02x%02x\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" ;;
+        1)  sleep 0.2    # let the menu close first
+            out=$(hyprpicker --format hex 2>/dev/null) || return 1
+            [[ $out =~ \#?([0-9a-fA-F]{6}) ]] || return 1
+            echo "${BASH_REMATCH[1]}" ;;
+        2)  out=$(fuzzel --dmenu --prompt-only "Hex color (e.g. ff8c42)  " </dev/null) || return 1
+            out=${out//[[:space:]]/}
+            out=${out#\#}
+            [[ $out =~ ^[0-9a-fA-F]{6}$ ]] || { notify-send -a felineOS "Colors" "'$out' isn't a hex color like ff8c42."; return 1; }
+            echo "$out" ;;
+        *)  return 1 ;;
+    esac
+}
+
+# The accent in use now (the color wheel starts there).
+accent_now() {
+    if [[ -f $USER_DIR/accent ]]; then cat "$USER_DIR/accent"; else echo ff8c42; fi
+}
+
 cmd_set() {
     local palette tmp
     palette=$(palette_for "$1")
@@ -104,6 +204,7 @@ cmd_set() {
     tmp=$(mktemp -d "$(dirname "$USER_DIR")/.theme.XXXXXX")
     render "$tmp"
     printf '%s\n' "${P[name]}" > "$tmp/current"
+    printf '%s\n' "${P[accent]}" > "$tmp/accent"
     rm -rf "$USER_DIR"
     mv "$tmp" "$USER_DIR"
     set_gtk_accent "${P[gtk_accent]}"
@@ -121,16 +222,29 @@ cmd_reset() {
 }
 
 cmd_menu() {
-    local files=() labels=() f name cur idx
+    local files=() labels=() f name cur idx hex
     cur=$(current)
     for f in "$THEMES"/*.palette; do
         name=$(env -i bash -c 'source "$1"; echo "$name"' _ "$f" 2>/dev/null) || continue
         files+=("$f")
         if [[ $name == "$cur" ]]; then labels+=("󰏘  $name  (current)"); else labels+=("󰏘  $name"); fi
     done
+    if [[ $cur == Wallpaper ]]; then labels+=("󰸉  From the wallpaper  (current)"); else labels+=("󰸉  From the wallpaper"); fi
+    if [[ $cur == "Custom #"* ]]; then labels+=("󰴱  Pick a color…  (current: ${cur#Custom })"); else labels+=("󰴱  Pick a color…"); fi
     idx=$(printf '%s\n' "${labels[@]}" | fuzzel --dmenu --minimal-lines --index --prompt "Colors  ") || exit 0
-    [[ $idx =~ ^[0-9]+$ ]] && (( idx < ${#files[@]} )) || exit 0
-    if [[ ${files[idx]} == "$THEMES/tabby.palette" ]]; then cmd_reset; else cmd_set "${files[idx]}"; fi
+    [[ $idx =~ ^[0-9]+$ ]] || exit 0
+    if (( idx == ${#files[@]} )); then
+        from_wallpaper
+    elif (( idx == ${#files[@]} + 1 )); then
+        hex=$(ask_color) || exit 0
+        from_color "$hex"
+    elif (( idx < ${#files[@]} )); then
+        if [[ ${files[idx]} == "$THEMES/tabby.palette" ]]; then cmd_reset; else cmd_set "${files[idx]}"; fi
+    fi
+}
+
+from_wallpaper() {
+    from_image "$(felineos-wallpaper path)" Wallpaper
 }
 
 case ${1:-menu} in
@@ -139,6 +253,9 @@ case ${1:-menu} in
     current) current ;;
     set)     [[ $# -eq 2 ]] || die "usage: felineos-theme set NAME|FILE"; cmd_set "$2" ;;
     reset)   cmd_reset ;;
+    from-wallpaper) from_wallpaper ;;
+    from-image)     [[ $# -eq 2 ]] || die "usage: felineos-theme from-image FILE"; from_image "$2" ;;
+    from-color)     [[ $# -eq 2 ]] || die "usage: felineos-theme from-color RRGGBB"; from_color "$2" ;;
     path)    [[ $# -eq 2 ]] || die "usage: felineos-theme path REL"
              if [[ -f $USER_DIR/$2 ]]; then echo "$USER_DIR/$2"; else echo "$DEFAULT_DIR/$2"; fi ;;
     render)  [[ $# -eq 3 ]] || die "usage: felineos-theme render PALETTE OUTDIR"

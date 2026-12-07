@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# felineos-wallpaper: the desktop wallpaper (also shown, blurred, on the lock screen).
+#
+# The chosen picture is remembered as a link, ~/.config/felineos/wallpaper,
+# pointing at the file (it is not copied: if the file goes away, the felineOS
+# default comes back). swaybg draws it.
+#
+# Usage:
+#   felineos-wallpaper              pick a wallpaper from a menu (Settings > Wallpaper)
+#   felineos-wallpaper set FILE     use FILE (png, jpg, webp)
+#   felineos-wallpaper reset        back to the felineOS wallpaper
+#   felineos-wallpaper path         print the wallpaper in use
+#   felineos-wallpaper start        draw it (Hyprland autostart)
+#
+# If the colors come from the wallpaper (Settings > Colors > From wallpaper),
+# changing the wallpaper updates them too.
+set -euo pipefail
+
+DEFAULT=/usr/share/backgrounds/felineos/black-cat.png
+SYSTEM_DIR=/usr/share/backgrounds/felineos
+LINK=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/wallpaper
+
+die() { echo "felineos-wallpaper: $*" >&2; exit 1; }
+
+current() {
+    local f
+    f=$(readlink -f -- "$LINK" 2>/dev/null) && [[ -f $f && -r $f ]] && { echo "$f"; return; }
+    echo "$DEFAULT"
+}
+
+is_image() {
+    [[ -f $1 && -r $1 ]] || return 1
+    local lower=${1,,}
+    [[ $lower =~ \.(png|jpe?g|webp)$ ]]
+}
+
+# Start swaybg on the new picture first, then stop the old one: no black flash.
+draw() {
+    [[ -n ${WAYLAND_DISPLAY:-} ]] || return 0
+    local old
+    old=$(pgrep -x swaybg || true)
+    setsid -f swaybg -m fill -i "$1" >/dev/null 2>&1
+    if [[ -n $old ]]; then
+        sleep 0.4
+        kill $old 2>/dev/null || true
+    fi
+}
+
+# Colors follow the wallpaper when that is the chosen theme.
+follow_colors() {
+    [[ $(felineos-theme current 2>/dev/null) == Wallpaper ]] || return 0
+    felineos-theme from-wallpaper >/dev/null || notify-send -a felineOS "Colors" "Couldn't take colors from this wallpaper." || true
+}
+
+cmd_set() {
+    local img
+    img=$(realpath -e -- "$1" 2>/dev/null) || die "no such file: $1"
+    is_image "$img" || die "$1: not a PNG, JPEG or WebP picture"
+    mkdir -p "$(dirname "$LINK")"
+    ln -sfn -- "$img" "$LINK"
+    draw "$img"
+    follow_colors
+    echo "Wallpaper: $img"
+}
+
+cmd_reset() {
+    rm -f -- "$LINK"
+    draw "$DEFAULT"
+    follow_colors
+    echo "Wallpaper: $DEFAULT (default)"
+}
+
+# Pictures offered in the menu: felineOS wallpapers, then ~/Pictures/Wallpapers
+# and ~/Pictures (top level only, so a big photo library doesn't flood the list).
+menu_files() {
+    local pics
+    pics=$(xdg-user-dir PICTURES 2>/dev/null || echo "$HOME/Pictures")
+    {
+        find "$SYSTEM_DIR" -maxdepth 1 -type f 2>/dev/null | sort
+        find "$pics/Wallpapers" -maxdepth 2 -type f 2>/dev/null | sort
+        find "$pics" -maxdepth 1 -type f 2>/dev/null | sort
+    } | grep -iE '\.(png|jpe?g|webp)$' | head -n 200
+}
+
+choose_file() {
+    zenity --file-selection --title "Choose a wallpaper" \
+        --filename "$(xdg-user-dir PICTURES 2>/dev/null || echo "$HOME")/" \
+        --file-filter "Pictures | *.png *.PNG *.jpg *.JPG *.jpeg *.JPEG *.webp *.WEBP" 2>/dev/null
+}
+
+cmd_menu() {
+    local files=() labels=() f cur idx pick label
+    cur=$(current)
+    labels+=("󰉋  Choose a file…")
+    while IFS= read -r f; do
+        files+=("$f")
+        if [[ $f == "$SYSTEM_DIR"/* ]]; then label="${f##*/}  (felineOS)"; else label=${f/#$HOME/\~}; fi
+        if [[ $f == "$cur" ]]; then labels+=("󰸉  $label  (current)"); else labels+=("󰸉  $label"); fi
+    done < <(menu_files)
+    idx=$(printf '%s\n' "${labels[@]}" | fuzzel --dmenu --index --prompt "Wallpaper  ") || exit 0
+    [[ $idx =~ ^[0-9]+$ ]] && (( idx <= ${#files[@]} )) || exit 0
+    if (( idx == 0 )); then
+        pick=$(choose_file) || exit 0
+    else
+        pick=${files[idx-1]}
+    fi
+    [[ -n $pick ]] || exit 0
+    if [[ $pick == "$DEFAULT" ]]; then cmd_reset; else cmd_set "$pick" || { notify-send -a felineOS "Wallpaper" "Not a PNG, JPEG or WebP picture."; exit 1; }; fi
+
+    # Offer to match the colors (unless they already follow the wallpaper).
+    [[ $(felineos-theme current 2>/dev/null) != Wallpaper ]] || exit 0
+    idx=$(printf '%s\n' "󰏘  Yes, take the colors from this wallpaper" "󰜺  No, keep the current colors" \
+        | fuzzel --dmenu --minimal-lines --index --prompt "Match colors?  ") || exit 0
+    [[ $idx == 0 ]] && felineos-theme from-wallpaper
+    exit 0
+}
+
+case ${1:-menu} in
+    menu)  cmd_menu ;;
+    set)   [[ $# -eq 2 ]] || die "usage: felineos-wallpaper set FILE"; cmd_set "$2" ;;
+    reset) cmd_reset ;;
+    path)  current ;;
+    start) exec swaybg -m fill -i "$(current)" ;;
+    -h|--help|help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" ;;
+    *)     die "unknown command '$1' (see: felineos-wallpaper --help)" ;;
+esac

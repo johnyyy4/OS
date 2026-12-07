@@ -58,7 +58,6 @@ local terminal    = "kitty"
 local fileManager = "thunar"
 local menu        = "fuzzel"
 local browser     = "firefox"
-local wallpaper   = "/usr/share/backgrounds/felineos/black-cat.png"
 
 
 -------------------
@@ -66,7 +65,8 @@ local wallpaper   = "/usr/share/backgrounds/felineos/black-cat.png"
 -------------------
 
 hl.on("hyprland.start", function ()
-    hl.exec_cmd("swaybg -m fill -i " .. wallpaper)
+    -- Wallpaper (Settings > Wallpaper; felineos-wallpaper runs swaybg).
+    hl.exec_cmd("felineos-wallpaper start")
     -- Bar and notifications in the current theme (or the user's own ~/.config/waybar, mako).
     hl.exec_cmd("felineos-waybar")
     hl.exec_cmd("felineos-mako")
@@ -172,7 +172,7 @@ hl.config({
 
 hl.config({
     misc = {
-        force_default_wallpaper = 0,   -- our own wallpaper is drawn by swaybg (see AUTOSTART)
+        force_default_wallpaper = 0,   -- our own wallpaper is drawn by felineos-wallpaper (see AUTOSTART)
         disable_hyprland_logo   = true,
         -- Uses VRR/FreeSync only for fullscreen apps (games), avoiding flicker on the desktop.
         vrr                     = 2,
@@ -277,6 +277,24 @@ hl.window_rule({
     float  = true,
     center = true,
     size   = { "(monitor_w*0.7)", "(monitor_h*0.7)" },
+})
+
+-- Dialogs float centered; tiled they fill half the screen with the dialog in
+-- one corner. zenity: the color wheel (Settings > Colors). The portal draws
+-- the Open/Save file dialogs of every app (Settings > Wallpaper, Firefox...).
+hl.window_rule({
+    name  = "felineos-dialogs-float",
+    match = { class = "^(org.gnome.Zenity|zenity)$" },
+    float  = true,
+    center = true,
+})
+
+hl.window_rule({
+    name  = "felineos-file-dialogs-float",
+    match = { class = "^(xdg-desktop-portal-gtk)$" },
+    float  = true,
+    center = true,
+    size   = { "(monitor_w*0.6)", "(monitor_h*0.6)" },
 })
 
 hl.window_rule({

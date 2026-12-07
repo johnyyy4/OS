@@ -9,7 +9,7 @@ An Arch-based Linux distro focused on cats, gaming, built to be lightweight and 
 2. **Gaming base**: Steam, Proton, gamescope, MangoHud, GameMode, AMD/Intel drivers
 3. **Desktop**: Hyprland (Wayland) with a default felineOS rice and cat-themed color themes (Tabby, Tuxedo, Forest)
 4. **Installer**: `felineos-install` on the live ISO ("Install felineOS" in the app menu), whole disk or next to Windows
-5. **Later**: Steam console mode, colors from the wallpaper, NVIDIA support, disk encryption
+5. **Later**: Steam console mode, NVIDIA support, disk encryption
 
 ## Building
 Requires an Arch Linux host.
@@ -40,7 +40,7 @@ Not supported yet: disk encryption, Secure Boot (turn it off in the firmware set
 
 ## felineOS packages
 Everything felineOS-specific is shipped as normal pacman packages, so installed systems get fixes through `pacman -Syu`:
-- `felineos-desktop`: Hyprland and desktop apps, the felineOS tools (`felineos-settings`, `-wifi`, `-power`, `-powermode`, `-lock`, `-theme`), color themes, lock screen and idle settings, defaults in `/usr/share/felineos/config` and `/etc/xdg/kitty`, wallpapers. We never overwrite files owned by other packages.
+- `felineos-desktop`: Hyprland and desktop apps, the felineOS tools (`felineos-settings`, `-wifi`, `-power`, `-powermode`, `-lock`, `-theme`, `-wallpaper`), color themes, lock screen and idle settings, defaults in `/usr/share/felineos/config` and `/etc/xdg/kitty`, wallpapers. We never overwrite files owned by other packages.
 - `felineos-gaming`: Steam, gamescope, MangoHud, GameMode, Mesa and Vulkan drivers for AMD and Intel.
 - `felineos-keyring`: the team's public signing keys (from `keyring/`), so pacman can verify the `[felineos]` repo. Also ships `/etc/pacman.d/felineos-mirrorlist`.
 
@@ -65,6 +65,7 @@ It builds only packages that are newer than the published ones, signs them with 
 **Settings → Colors** (or `felineos-theme set tuxedo`) switches the colors of Hyprland, Waybar, fuzzel, mako, kitty, the lock screen and the GTK accent, live.
 - A theme is a palette: `/usr/share/felineos/themes/*.palette` (a few named hex colors). To make your own, copy one, change the colors, and run `felineos-theme set /path/to/mine.palette`.
 - `felineos-theme` fills the palette into the templates in `/usr/share/felineos/theme-templates`. The default (Tabby) is generated into `/usr/share/felineos/config` when the package is built; your chosen theme goes to `~/.config/felineos/theme` and wins over it. `felineos-theme reset` goes back to Tabby.
+- **Colors from the wallpaper or one color:** Settings → Colors → *From the wallpaper* (or `felineos-theme from-wallpaper`) makes a theme from your wallpaper with matugen, and it follows when you change the wallpaper. *Pick a color…* builds a theme around one color: color wheel, eyedropper, or a hex code (`felineos-theme from-color ff8c42`). `felineos-theme from-image FILE` works with any picture.
 - In kitty only the background, text, cursor and selection follow the theme; the 16 terminal colors stay the same so `ls`, git and vim stay readable.
 
 ### Ricing
@@ -95,7 +96,8 @@ There is no desktop right-click menu (Hyprland has no desktop to click). Setting
 | Bluetooth | Blueman |
 | Displays | nwg-displays |
 | Sound | pavucontrol |
-| Colors | felineOS color theme (Tabby, Tuxedo, Forest) |
+| Wallpaper | felineOS wallpaper, `~/Pictures/Wallpapers`, `~/Pictures` or any file (`felineos-wallpaper`); offers to match the colors |
+| Colors | felineOS color theme (Tabby, Tuxedo, Forest), from the wallpaper, or around a picked color |
 | Appearance | nwg-look (GTK theme, icons, cursor, fonts) |
 | Network connections | nm-connection-editor (VPN, static IP, enterprise Wi-Fi) |
 | Power mode | power saver / balanced / performance |
