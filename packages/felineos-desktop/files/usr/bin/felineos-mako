@@ -2,6 +2,7 @@
 # felineos-mako: start mako with ~/.config/mako/config if the user has one,
 # otherwise the felineOS config in the current theme (see felineos-theme).
 # mako doesn't search XDG_CONFIG_DIRS, hence --config.
+felineos-theme refresh 2>/dev/null || true    # after felineOS updates, see felineos-theme
 if [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/mako/config ]]; then
     exec mako "$@"
 fi

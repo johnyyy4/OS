@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# felineos-idle-suspend: suspend after a long idle time, but only on battery.
+# Called by hypridle (/usr/share/felineos/config/hypr/hypridle.conf). Desktop PCs
+# and plugged-in laptops stay on (locked, screen off), so Steam downloads and
+# other long jobs keep running.
+shopt -s nullglob
+battery=0
+for ps in /sys/class/power_supply/*; do
+    [[ $(<"$ps/type") == Battery && $(<"$ps/scope" 2>/dev/null) != Device ]] && battery=1
+    # Mains, or USB-C power delivery, plugged in.
+    if [[ $(<"$ps/type") == Mains || $(<"$ps/type") == USB* ]] && [[ $(<"$ps/online" 2>/dev/null) == 1 ]]; then
+        exit 0
+    fi
+done
+(( battery )) || exit 0    # no battery: a desktop PC
+exec systemctl suspend

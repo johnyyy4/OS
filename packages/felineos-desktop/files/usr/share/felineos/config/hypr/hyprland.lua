@@ -179,6 +179,20 @@ hl.config({
     },
 })
 
+hl.config({
+    render = {
+        -- Fullscreen games are shown directly by the GPU, skipping the compositor
+        -- (lower input lag). 2 = only for windows that say they're games.
+        -- If a fullscreen game flickers, set this to 0 in your hyprland.lua.
+        direct_scanout = 2,
+    },
+    ecosystem = {
+        -- Hyprland's own "what's new" window after its updates: felineOS updates
+        -- Hyprland for you and documents changes itself.
+        no_update_news = true,
+    },
+})
+
 
 ---------------
 ---- INPUT ----
@@ -292,6 +306,15 @@ hl.window_rule({
 hl.window_rule({
     name  = "felineos-file-dialogs-float",
     match = { class = "^(xdg-desktop-portal-gtk)$" },
+    float  = true,
+    center = true,
+    size   = { "(monitor_w*0.6)", "(monitor_h*0.6)" },
+})
+
+-- The update terminal (bar button, felineos-update).
+hl.window_rule({
+    name  = "felineos-update-float",
+    match = { class = "^(felineos-update)$" },
     float  = true,
     center = true,
     size   = { "(monitor_w*0.6)", "(monitor_h*0.6)" },

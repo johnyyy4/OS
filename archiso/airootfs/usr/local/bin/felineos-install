@@ -305,7 +305,10 @@ fi
 
 # Live pacman.conf + multilib (Steam) + our signed [felineos] repo.
 PACCONF=/tmp/felineos-pacman.conf
-sed '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf > "$PACCONF"
+# Also: 10 downloads at once (faster install and updates), colored output.
+sed -e '/^#\[multilib\]/,/^#Include/ s/^#//' \
+    -e 's/^#\?ParallelDownloads.*/ParallelDownloads = 10/' \
+    -e 's/^#Color$/Color/' /etc/pacman.conf > "$PACCONF"
 cat >> "$PACCONF" <<'EOF'
 
 [felineos]
@@ -315,6 +318,18 @@ EOF
 
 # Dual boot: os-prober finds Windows for the GRUB menu; ntfs-3g to open Windows drives.
 [[ $MODE == alongside ]] && TARGET_PACKAGES+=(os-prober ntfs-3g)
+
+# Written before pacstrap, so the kernels' boot images (initramfs) are built
+# once, during pacstrap, with the right settings (not again afterwards).
+# busybox (udev) init, because grub-btrfs-overlayfs is an ash hook: it lets
+# read-only snapshots boot from the GRUB menu (changes then live in RAM).
+# The keymap hook reads vconsole.conf.
+mkdir -p "$MNT/etc/mkinitcpio.conf.d"
+cat > "$MNT/etc/mkinitcpio.conf.d/10-felineos.conf" <<'EOF'
+# felineOS (written by felineos-install)
+HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block filesystems fsck grub-btrfs-overlayfs)
+EOF
+echo "KEYMAP=$KEYMAP" > "$MNT/etc/vconsole.conf"
 
 log "Installing packages (this takes a while)"
 pacstrap -K -C "$PACCONF" "$MNT" "${TARGET_PACKAGES[@]}" 2>&1 | tee -a "$LOG" \
@@ -329,7 +344,6 @@ genfstab -U "$MNT" >> "$MNT/etc/fstab"
 ln -sf "/usr/share/zoneinfo/$TZ_CHOICE" "$MNT/etc/localtime"
 sed -i 's/^#\(en_US.UTF-8 UTF-8\)/\1/' "$MNT/etc/locale.gen"
 echo "LANG=en_US.UTF-8" > "$MNT/etc/locale.conf"
-echo "KEYMAP=$KEYMAP" > "$MNT/etc/vconsole.conf"
 echo "$HOSTNAME_" > "$MNT/etc/hostname"
 cat > "$MNT/etc/hosts" <<EOF
 127.0.0.1   localhost
@@ -347,14 +361,6 @@ cat > "$MNT/etc/systemd/zram-generator.conf" <<'EOF'
 [zram0]
 zram-size = min(ram / 2, 8192)
 compression-algorithm = zstd
-EOF
-
-# Initramfs: busybox (udev) init, because grub-btrfs-overlayfs is an ash hook.
-# It lets read-only snapshots boot from the GRUB menu (changes then live in RAM).
-mkdir -p "$MNT/etc/mkinitcpio.conf.d"
-cat > "$MNT/etc/mkinitcpio.conf.d/10-felineos.conf" <<'EOF'
-# felineOS (written by felineos-install)
-HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block filesystems fsck grub-btrfs-overlayfs)
 EOF
 
 # GRUB
@@ -405,7 +411,6 @@ hwclock --systohc
 locale-gen
 useradd -m -G wheel,video,audio,input,gamemode -s /bin/bash -c "$FULLNAME" "$USERNAME"
 passwd -l root
-mkinitcpio -P
 if [[ $BOOTMODE == uefi ]]; then
     grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=felineOS
     # Second copy at the fallback path, for firmware that forgets boot entries.

@@ -4,6 +4,7 @@
 @define-color surface  #{{surface}};
 @define-color muted    #{{muted}};
 @define-color text     #{{text}};
+@define-color subtext  #{{subtext}};
 @define-color accent   #{{accent}};
 @define-color accent2  #{{accent2}};
 @define-color urgent   #{{urgent}};
@@ -50,7 +51,7 @@ window#waybar {
     color: @accent2;
 }
 
-#tray, #pulseaudio, #network, #battery {
+#tray, #custom-update, #pulseaudio, #network, #battery {
     padding: 0 10px;
     margin: 4px 2px;
     border-radius: 8px;
@@ -64,7 +65,7 @@ window#waybar {
     font-size: 15px;
 }
 #custom-power { margin-right: 4px; }
-#network:hover, #pulseaudio:hover, #custom-settings:hover {
+#network:hover, #pulseaudio:hover, #custom-update:hover, #custom-settings:hover {
     background: @muted;
 }
 #custom-power:hover {
@@ -74,3 +75,8 @@ window#waybar {
 
 #battery.warning  { color: @accent2; }
 #battery.critical { color: @urgent; }
+
+/* Updates: yellow-ish accent when some are waiting, quiet when up to date. */
+#custom-update.pending { color: @accent2; font-weight: bold; }
+#custom-update.updated { color: @subtext; }
+#custom-update.unknown { color: @subtext; }

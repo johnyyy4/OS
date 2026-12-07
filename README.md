@@ -32,7 +32,8 @@ It picks the fastest mirrors for your country, then installs:
 - btrfs (zstd compression) with subvolumes `@`, `@home`, `@log`, `@pkg`, `@snapshots`
 - snapper snapshots before and after every pacman update (snap-pac), bootable from the GRUB menu ("felineOS snapshots")
 - linux-zen, with linux-lts as a fallback under "Advanced options"
-- GRUB for UEFI and BIOS, zram swap, greetd + tuigreet login, NetworkManager
+- GRUB for UEFI and BIOS, zram swap (tuned like Fedora/CachyOS: swappiness 180), greetd + tuigreet login, NetworkManager
+- pacman with 10 parallel downloads and colors; makepkg builds on all CPU cores
 - ufw firewall: incoming connections blocked, except Steam Remote Play and Steam LAN transfers from your local network (`sudo ufw status`; open more with `sudo ufw allow PORT`)
 - weekly package cache cleanup (keeps the 2 newest versions), power modes (power-profiles-daemon)
 
@@ -40,7 +41,7 @@ Not supported yet: disk encryption, Secure Boot (turn it off in the firmware set
 
 ## felineOS packages
 Everything felineOS-specific is shipped as normal pacman packages, so installed systems get fixes through `pacman -Syu`:
-- `felineos-desktop`: Hyprland and desktop apps, the felineOS tools (`felineos-settings`, `-wifi`, `-power`, `-powermode`, `-lock`, `-theme`, `-wallpaper`), color themes, lock screen and idle settings, defaults in `/usr/share/felineos/config` and `/etc/xdg/kitty`, wallpapers. We never overwrite files owned by other packages.
+- `felineos-desktop`: Hyprland and desktop apps, the felineOS tools (`felineos-settings`, `-wifi`, `-power`, `-powermode`, `-lock`, `-theme`, `-wallpaper`, `-update`), color themes, lock screen and idle settings, defaults in `/usr/share/felineos/config` and `/etc/xdg/kitty`, wallpapers. We never overwrite files owned by other packages.
 - `felineos-gaming`: Steam, gamescope, MangoHud, GameMode, Mesa and Vulkan drivers for AMD and Intel.
 - `felineos-keyring`: the team's public signing keys (from `keyring/`), so pacman can verify the `[felineos]` repo. Also ships `/etc/pacman.d/felineos-mirrorlist`.
 
@@ -71,7 +72,7 @@ It builds only packages that are newer than the published ones, signs them with 
 ### Ricing
 - **Hyprland:** `~/.config/hypr/hyprland.lua` loads the felineOS defaults with `dofile(...)`. Add your changes below that line and they override the defaults, while you still get theme updates.
 - **Waybar, fuzzel, mako, hyprlock:** copy the generated file from `/usr/share/felineos/config/<app>/` to `~/.config/<app>/` and edit your copy. Yours wins over every theme.
-- **Idle times** (dim 5 min, lock 10, screen off 11, suspend 30): copy `/usr/share/felineos/config/hypr/hypridle.conf` to `~/.config/hypr/`.
+- **Idle times** (dim 5 min, lock 10, screen off 11, suspend 30 only on battery: plugged in or a desktop PC it stays on, so downloads keep going): copy `/usr/share/felineos/config/hypr/hypridle.conf` to `~/.config/hypr/`.
 - **kitty:** copy `/etc/xdg/kitty/kitty.conf` to `~/.config/kitty/kitty.conf`.
 
 ## Testing in a VM
@@ -102,6 +103,10 @@ There is no desktop right-click menu (Hyprland has no desktop to click). Setting
 | Network connections | nm-connection-editor (VPN, static IP, enterprise Wi-Fi) |
 | Power mode | power saver / balanced / performance |
 | Power | lock / log out / suspend / reboot / shut down |
+
+**Updates:** the pacman icon in the bar shows how many updates are waiting (checked hourly, right-click to check now). Click it to update everything (Arch and felineOS packages) in a terminal: type your password when asked. From a terminal: `sudo pacman -Syu`.
+
+**Games:** fullscreen games get direct scanout (lower input lag) and VRR/FreeSync. If a fullscreen game flickers, add `hl.config({ render = { direct_scanout = 0 } })` to your `~/.config/hypr/hyprland.lua`.
 
 Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default to a dark theme (adw-gtk3-dark) with the theme's accent color.
 

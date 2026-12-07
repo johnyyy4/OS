@@ -20,11 +20,13 @@
 #   felineos-theme from-image FILE  make a theme from a picture
 #   felineos-theme from-color HEX   make a theme around one color, e.g. ff8c42
 #   felineos-theme reset            back to the default theme
+#   felineos-theme refresh          render the theme again if a felineOS update changed
+#                                   the templates (run at login by felineos-waybar/-mako)
 #   felineos-theme path REL         print the config file in use, e.g. waybar/style.css
 #   felineos-theme render PALETTE OUTDIR   fill the templates (used by the package build)
 set -euo pipefail
 
-THEMES=/usr/share/felineos/themes
+THEMES=${FELINEOS_THEMES:-/usr/share/felineos/themes}
 TEMPLATES=${FELINEOS_THEME_TEMPLATES:-/usr/share/felineos/theme-templates}
 DEFAULT_DIR=/usr/share/felineos/config
 USER_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/theme
@@ -61,7 +63,9 @@ render() {
     while IFS= read -r -d '' tpl; do
         rel=${tpl#"$TEMPLATES"/}
         text=$(<"$tpl")
-        for key in "${KEYS[@]}"; do text=${text//"{{$key}}"/${P[$key]}}; done
+        # Quoted replacement: bash 5.2 would turn an unquoted "&" (e.g. a theme
+        # called "Cats & Dogs") into the matched placeholder.
+        for key in "${KEYS[@]}"; do text=${text//"{{$key}}"/"${P[$key]}"}; done
         [[ $text != *'{{'*'}}'* ]] || die "$rel: unknown {{placeholder}} left"
         mkdir -p "$out/$(dirname "$rel")"
         printf '%s\n' "$text" > "$out/$rel.tmp"
@@ -196,17 +200,68 @@ accent_now() {
     if [[ -f $USER_DIR/accent ]]; then cat "$USER_DIR/accent"; else echo ff8c42; fi
 }
 
-cmd_set() {
-    local palette tmp
-    palette=$(palette_for "$1")
-    load_palette "$palette"
+# One theme change at a time (felineos-waybar and -mako both refresh at login).
+lock() {
     mkdir -p "$(dirname "$USER_DIR")"
+    exec 9>"$(dirname "$USER_DIR")/.theme.lock"
+    flock 9
+}
+
+# A fingerprint of the templates. The user's theme is rendered once, when it's
+# picked; when a felineos-desktop update changes the templates (e.g. a new bar
+# button), `refresh` sees a different fingerprint and renders it again.
+templates_stamp() {
+    find "$TEMPLATES" -type f -print0 | sort -z | xargs -0 cat | md5sum | cut -d' ' -f1
+}
+
+# Render PALETTE into the user's theme folder, replacing it in one step.
+write_theme() {
+    local palette=$1 tmp
+    load_palette "$palette"
     tmp=$(mktemp -d "$(dirname "$USER_DIR")/.theme.XXXXXX")
     render "$tmp"
     printf '%s\n' "${P[name]}" > "$tmp/current"
     printf '%s\n' "${P[accent]}" > "$tmp/accent"
+    cp "$palette" "$tmp/palette"            # kept, to render it again after updates
+    templates_stamp > "$tmp/templates.stamp"
     rm -rf "$USER_DIR"
     mv "$tmp" "$USER_DIR"
+}
+
+# The palette the user's theme was made from.
+saved_palette() {
+    local cur f name
+    if [[ -f $USER_DIR/palette ]]; then echo "$USER_DIR/palette"; return 0; fi
+    # Themes picked before felineos-desktop 0.7.0 didn't keep it: find it by name.
+    cur=$(current)
+    case $cur in
+        Wallpaper|Picture|"Custom #"*) [[ -f $GENERATED ]] && { echo "$GENERATED"; return 0; } ;;
+    esac
+    for f in "$THEMES"/*.palette; do
+        name=$(env -i bash -c 'source "$1"; echo "$name"' _ "$f" 2>/dev/null) || continue
+        [[ $name == "$cur" ]] && { echo "$f"; return 0; }
+    done
+    return 1
+}
+
+cmd_refresh() {
+    [[ -f $USER_DIR/current ]] || return 0    # default theme: the package renders it
+    lock
+    [[ -f $USER_DIR/templates.stamp && $(<"$USER_DIR/templates.stamp") == "$(templates_stamp)" ]] && return 0
+    local palette
+    palette=$(saved_palette) || return 0      # not found (a palette file that's gone): keep it as is
+    write_theme "$palette"
+    # Hyprland read its colors at login, before this ran.
+    if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then hyprctl reload >/dev/null 2>&1 || true; fi
+    pkill -USR1 -x kitty 2>/dev/null || true
+    return 0
+}
+
+cmd_set() {
+    local palette
+    palette=$(palette_for "$1")
+    lock
+    write_theme "$palette"
     set_gtk_accent "${P[gtk_accent]}"
     reload_apps
     echo "Theme: ${P[name]}"
@@ -214,6 +269,7 @@ cmd_set() {
 
 cmd_reset() {
     [[ -n $USER_DIR && $USER_DIR == */felineos/theme ]] || die "refusing to delete $USER_DIR"
+    lock
     rm -rf "$USER_DIR"
     load_palette "$THEMES/tabby.palette"
     set_gtk_accent "${P[gtk_accent]}"
@@ -253,6 +309,7 @@ case ${1:-menu} in
     current) current ;;
     set)     [[ $# -eq 2 ]] || die "usage: felineos-theme set NAME|FILE"; cmd_set "$2" ;;
     reset)   cmd_reset ;;
+    refresh) cmd_refresh ;;
     from-wallpaper) from_wallpaper ;;
     from-image)     [[ $# -eq 2 ]] || die "usage: felineos-theme from-image FILE"; from_image "$2" ;;
     from-color)     [[ $# -eq 2 ]] || die "usage: felineos-theme from-color RRGGBB"; from_color "$2" ;;

@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# felineos-update: update the whole system (Arch + felineOS packages).
+#
+# The Waybar button shows a pacman icon with the number of updates; clicking it
+# opens a terminal that lists them and runs `sudo pacman -Syu` (you type your
+# password there). The count is checked once an hour without root (checkupdates
+# syncs a private copy of the package databases).
+#
+# Usage:
+#   felineos-update          open the update terminal (the bar button)
+#   felineos-update run      the update itself, inside that terminal
+#   felineos-update status   one line of JSON for Waybar
+set -uo pipefail
+
+SIGNAL=8   # Waybar module "custom/update" has "signal": 8
+
+refresh_bar() { pkill -RTMIN+$SIGNAL -x waybar 2>/dev/null || true; }
+
+status() {
+    local list count rc
+    list=$(checkupdates 2>/dev/null); rc=$?
+    # checkupdates: 0 = updates, 2 = none, anything else = couldn't check (offline).
+    case $rc in
+        0)  count=$(grep -c . <<<"$list")
+            # Tooltip: the first 20 updates, one per line.
+            jq -cn --arg n "$count" --arg list "$(head -n 20 <<<"$list")" --argjson more $(( count > 20 ? count - 20 : 0 )) '{
+                text: "󰮯 \($n)",
+                tooltip: ("\($n) updates (click to install):\n" + $list + (if $more > 0 then "\n… and \($more) more" else "" end)),
+                class: "pending"
+            }' ;;
+        2)  jq -cn '{text: "󰮯", tooltip: "Up to date", class: "updated"}' ;;
+        *)  jq -cn '{text: "󰮯", tooltip: "Couldn'"'"'t check for updates (offline?)\nClick to update anyway", class: "unknown"}' ;;
+    esac
+}
+
+run() {
+    printf '\e]2;felineOS update\a'   # terminal title
+    echo "=^.^=  felineOS update"
+    echo
+    # -Syu updates everything: Arch packages, felineOS packages, kernels.
+    if sudo pacman -Syu; then
+        echo
+        echo "Done: your system is up to date."
+        # A new kernel or core system parts only take effect after a reboot.
+        if [[ ! -d /usr/lib/modules/$(uname -r) ]]; then
+            echo "A new kernel was installed: restart the computer to use it."
+        fi
+    else
+        echo
+        echo "The update didn't finish (see the messages above)."
+        echo "Nothing is broken: you can try again later, or ask for help with the messages above."
+    fi
+    refresh_bar
+    echo
+    read -rsn1 -p "Press any key to close this window."
+}
+
+case ${1:-open} in
+    open)
+        # One update window at a time.
+        if hyprctl clients -j 2>/dev/null | jq -e 'any(.[]; .class == "felineos-update")' >/dev/null; then
+            hyprctl dispatch 'hl.dsp.focus({ window = "class:felineos-update" })' >/dev/null 2>&1
+            exit 0
+        fi
+        exec kitty --class felineos-update -e felineos-update run ;;
+    run)    run ;;
+    status) status ;;
+    -h|--help|help) sed -n '2,/^set -uo/{/^set -uo/d;s/^# \{0,1\}//;p}' "$0" ;;
+    *)      echo "felineos-update: unknown command '$1' (see: felineos-update --help)" >&2; exit 1 ;;
+esac

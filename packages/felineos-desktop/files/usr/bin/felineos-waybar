@@ -3,6 +3,8 @@
 # otherwise the felineOS bar in the current theme (see felineos-theme).
 # Waybar would fall back to its own stock config in /etc/xdg, hence the paths.
 conf=${XDG_CONFIG_HOME:-$HOME/.config}/waybar
+# A felineOS update may have changed the theme templates: render the theme again.
+felineos-theme refresh 2>/dev/null || true
 if [[ -f $conf/config.jsonc || -f $conf/config ]]; then
     exec waybar "$@"
 fi

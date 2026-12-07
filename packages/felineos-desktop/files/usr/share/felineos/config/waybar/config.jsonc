@@ -10,7 +10,7 @@
 
     "modules-left": ["custom/cat", "hyprland/workspaces"],
     "modules-center": ["clock"],
-    "modules-right": ["tray", "pulseaudio", "network", "battery", "custom/settings", "custom/power"],
+    "modules-right": ["tray", "custom/update", "pulseaudio", "network", "battery", "custom/settings", "custom/power"],
 
     "custom/cat": {
         "format": "=^.^=",
@@ -51,6 +51,15 @@
         "states": { "warning": 25, "critical": 10 }
     },
     "tray": { "spacing": 8 },
+    // Updates: pacman icon + count, checked hourly; click = update everything (felineos-update).
+    "custom/update": {
+        "exec": "felineos-update status",
+        "return-type": "json",
+        "interval": 3600,
+        "signal": 8,
+        "on-click": "felineos-update",
+        "on-click-right": "pkill -RTMIN+8 -x waybar"
+    },
     "custom/settings": {
         "format": "󰒓",
         "tooltip-format": "Settings (Super+I)",
