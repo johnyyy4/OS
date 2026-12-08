@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Live ISO only: Steam isn't on the live USB (it keeps the ISO under GitHub's
+# 2 GiB file limit). felineos-install puts it on the installed system
+# (felineos-gaming). Super+G and a typed `steam` land here instead of nothing.
+# Installed on the live system by hand (sudo pacman -S steam): run it.
+[[ -x /usr/bin/steam ]] && exec /usr/bin/steam "$@"
+
+msg="Steam isn't on the live USB. Install felineOS (app menu → Install felineOS) and Steam comes with it."
+if [[ -t 1 ]]; then
+    echo "$msg"
+else
+    notify-send -a felineOS -i steam "Steam" "$msg" 2>/dev/null || echo "$msg" >&2
+fi
+exit 1

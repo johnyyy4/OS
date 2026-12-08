@@ -31,8 +31,6 @@ linux-firmware
 linux-firmware-marvell
 livecd-sounds
 lvm2
-man-db
-man-pages
 memtest86+
 memtest86+-efi
 mkinitcpio
@@ -68,10 +66,4 @@ xfsprogs
 zsh
 # ---- felineOS (built from ../packages, served from a local repo at build time) ----
 felineos-desktop
-felineos-gaming
 felineos-keyring
-# Listed explicitly too so pacman picks AMD/Intel when Steam asks for a 32-bit Vulkan driver.
-vulkan-radeon
-lib32-vulkan-radeon
-vulkan-intel
-lib32-vulkan-intel

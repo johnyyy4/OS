@@ -2,7 +2,7 @@
 
 An Arch-based Linux distro focused on cats, gaming, built to be lightweight and easy to rice
 
-**Status:** early development. Boots, installs (also next to Windows) and runs Steam; tested in VMs and on one laptop.
+**Status:** early alpha. Boots, installs (also next to Windows) and runs Steam; tested in VMs and on one laptop. Expect bugs, and back up your data before installing next to another OS.
 
 ## Roadmap
 1. **Base ISO**: boots, felineOS branding, reproducible build 
@@ -10,6 +10,32 @@ An Arch-based Linux distro focused on cats, gaming, built to be lightweight and 
 3. **Desktop**: Hyprland (Wayland) with a default felineOS rice and cat-themed color themes (Tabby, Tuxedo, Forest)
 4. **Installer**: `felineos-install` on the live ISO ("Install felineOS" in the app menu), whole disk or next to Windows
 5. **Later**: Steam console mode, NVIDIA support, disk encryption
+
+## Download
+Get the newest ISO from [Releases](https://github.com/johnyyy4/OS/releases) (the `iso-...` pre-releases; `repo-x86_64` is the package repo, not a download). Each release has:
+- `felineos-YYYY.MM.DD-x86_64.iso`: the live USB image (about 2 GB)
+- `....iso.sha256`: checksum, to check the download isn't broken
+- `....iso.sig`: GPG signature, to check the ISO really comes from us
+
+**Check it** (optional, Linux):
+```sh
+sha256sum -c felineos-*.iso.sha256
+curl -sO https://raw.githubusercontent.com/johnyyy4/OS/main/keyring/pokoplokop2008.asc
+gpg --import pokoplokop2008.asc
+gpg --verify felineos-*.iso.sig felineos-*.iso   # "Good signature", key F9F3 FA24 FB6A F301 53C4  A129 4F65 0D87 9952 E8B5
+```
+On Windows: `certutil -hashfile felineos-....iso SHA256` and compare with the `.sha256` file.
+
+**Write it to a USB stick** (at least 4 GB; everything on it is erased):
+- [Ventoy](https://www.ventoy.net): copy the ISO onto the stick, works next to other ISOs
+- Windows: [Rufus](https://rufus.ie) (pick "DD image mode" if it asks) or [balenaEtcher](https://etcher.balena.io)
+- Linux: `sudo dd if=felineos-....iso of=/dev/sdX bs=4M status=progress oflag=sync` (`/dev/sdX` = the stick, check with `lsblk`; the wrong letter erases that disk)
+
+**Boot it:** turn off **Secure Boot** in the firmware settings, then pick the USB stick in the boot menu (often F12, F11, F8 or Esc at power-on). The live system logs in by itself (user `feline`, password `feline`). Connect to the internet with the network icon in the bar, try things, then **Install felineOS** from the app menu (Super+Space).
+
+**On the live USB:** Steam isn't included, to keep the download small; the installer puts it on your installed system. Docs and man pages are left out of the live USB too.
+
+**Not supported yet:** NVIDIA GPUs (no driver set up), disk encryption, Secure Boot. Needs a 64-bit PC (x86_64) with UEFI or BIOS.
 
 ## Building
 Requires an Arch Linux host.
@@ -150,4 +176,4 @@ Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default t
 ## License
 felineOS is free software, licensed under the [GNU General Public License v3.0 or later](LICENSE) (GPL-3.0-or-later).
 The `archiso/` profile is based on Arch Linux's official `releng` profile from [archiso](https://gitlab.archlinux.org/archlinux/archiso), which is also GPL-3.0-or-later.
-Packages installed into the ISO (Hyprland, Steam, Mesa, ...) keep their own licenses.
+Packages installed into the ISO or by the installer (Hyprland, Steam, Mesa, ...) keep their own licenses.
