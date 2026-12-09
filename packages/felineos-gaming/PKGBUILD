@@ -2,7 +2,7 @@
 # Meta package: everything felineOS needs for gaming on AMD and Intel GPUs.
 pkgname=felineos-gaming
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc="felineOS gaming stack: Steam, gamescope, MangoHud, GameMode, AMD/Intel Vulkan"
 arch=('any')
 url="https://github.com/johnyyy4/OS"

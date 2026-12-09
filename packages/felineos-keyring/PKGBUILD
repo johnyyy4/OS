@@ -7,7 +7,7 @@
 # A lost or compromised key goes into _revoked (and out of _trusted), never just deleted.
 pkgname=felineos-keyring
 pkgver=1
-pkgrel=1
+pkgrel=2
 pkgdesc="felineOS package signing keys"
 arch=('any')
 url="https://github.com/johnyyy4/OS"

@@ -154,15 +154,33 @@ if [[ ${#TO_BUILD[@]} -eq 0 ]]; then
 fi
 
 # --- build + sign -----------------------------------------------------------------
+# Published packages are public, and makepkg writes a .BUILDINFO into each one with
+# the folder it was built in and EVERY package installed on the building PC
+# (pacman -Qi), with versions. Neither is anyone's business: build from a copy of
+# the committed source under $STAGE, with a pacman that lists no installed packages.
+mkdir -p "$STAGE/src"
+git archive HEAD packages keyring | tar -x -C "$STAGE/src"
+cat > "$STAGE/pacman-noquery" <<'EOF'
+#!/bin/bash
+# makepkg's .BUILDINFO asks for every installed package (pacman -Qi): answer nothing.
+[[ $# -eq 1 && $1 == -Qi ]] && exit 0
+exec pacman "$@"
+EOF
+chmod +x "$STAGE/pacman-noquery"
 NEW_PKGS=()
 for dir in "${TO_BUILD[@]}"; do
     info "Building $dir"
-    (cd "$dir" && PKGDEST="$STAGE/new" BUILDDIR="$STAGE/build" SRCDEST="$STAGE/build" \
+    (cd "$STAGE/src/$dir" && PACMAN="$STAGE/pacman-noquery" \
+        PKGDEST="$STAGE/new" BUILDDIR="$STAGE/build" SRCDEST="$STAGE/build" \
         makepkg --nodeps --force --clean --noconfirm --sign --key "$KEY")
 done
 for f in "$STAGE"/new/*.pkg.tar.zst; do
     base=$(basename "$f")
     [[ $base =~ ^[A-Za-z0-9._-]+$ ]] || die "file name not safe for GitHub assets: $base"
+    buildinfo=$(bsdtar -xOf "$f" .BUILDINFO)
+    if grep -q '^installed = ' <<<"$buildinfo" || grep -qF "$HOME" <<<"$buildinfo"; then
+        die "$base: .BUILDINFO contains this PC's package list or home folder; not publishing"
+    fi
     verify_sig "$f" "$f.sig"
     NEW_PKGS+=("$f")
 done
