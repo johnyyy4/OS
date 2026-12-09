@@ -33,21 +33,9 @@ On Windows: `certutil -hashfile felineos-....iso SHA256` and compare with the `.
 
 **Boot it:** turn off **Secure Boot** in the firmware settings, then pick the USB stick in the boot menu (often F12, F11, F8 or Esc at power-on). The live system logs in by itself (user `feline`, password `feline`). Connect to the internet with the network icon in the bar, try things, then **Install felineOS** from the app menu (Super+Space).
 
-**On the live USB:** Steam isn't included, to keep the download small; the installer puts it on your installed system. Docs and man pages are left out of the live USB too.
+**On the live USB:** Steam isn't included, to keep the download small; the installer puts it on your installed system. Docs and man pages are left out of the live USB too. Its clock switches to your timezone once you're online (offline it stays on UTC).
 
 **Not supported yet:** NVIDIA GPUs (no driver set up), disk encryption, Secure Boot. Needs a 64-bit PC (x86_64) with UEFI or BIOS.
-
-## Building
-Requires an Arch Linux host.
-
-```sh
-sudo pacman -S archiso base-devel
-sudo ./build.sh
-```
-
-`build.sh` first builds our own packages (`packages/*`) into a local repo in `repo/`, then builds the ISO with them. The ISO ends up in `out/`.
-
-Last, it checks that every program in the ISO can start (`felineos-check-libs`). Arch sometimes publishes a new library a little before the programs rebuilt for it; an ISO built in that window has programs that can't start (on 2026-12-07 that was fuzzel, so every felineOS menu was dead). Such an ISO is renamed to `*.iso.broken`: wait a few hours and build again.
 
 ## Installing
 Boot the live USB, connect to the internet (network icon in the bar), then open **Install felineOS** from the app menu (Super+Space). The installer asks how to install, then for a disk, keyboard layout, timezone, computer name and user:
@@ -66,55 +54,6 @@ It picks the fastest mirrors for your country, then installs:
 - weekly package cache cleanup (keeps the 2 newest versions), power modes (power-profiles-daemon)
 
 Not supported yet: disk encryption, Secure Boot (turn it off in the firmware settings), NVIDIA drivers.
-
-## felineOS packages
-Everything felineOS-specific is shipped as normal pacman packages, so installed systems get fixes through `pacman -Syu`:
-- `felineos-desktop`: Hyprland and desktop apps, the felineOS tools (`felineos-settings`, `-wifi`, `-power`, `-powermode`, `-lock`, `-theme`, `-wallpaper`, `-update`, `-menu`, `-check-libs`), color themes, lock screen and idle settings, defaults in `/usr/share/felineos/config` and `/etc/xdg/kitty`, wallpapers. We never overwrite files owned by other packages.
-- `felineos-gaming`: Steam, gamescope, MangoHud, GameMode, Mesa and Vulkan drivers for AMD and Intel.
-- `felineos-keyring`: the team's public signing keys (from `keyring/`), so pacman can verify the `[felineos]` repo. Also ships `/etc/pacman.d/felineos-mirrorlist`.
-
-### Package repo
-Installed systems get our packages from a signed pacman repo on GitHub Releases (tag `repo-x86_64`), with this in `/etc/pacman.conf`:
-```ini
-[felineos]
-SigLevel = Required
-Include = /etc/pacman.d/felineos-mirrorlist
-```
-pacman only accepts packages and databases signed by a key in `felineos-keyring`.
-
-**Publishing:** bump `pkgrel` (or `pkgver`) of every package you changed, commit, push, then run:
-```bash
-./scripts/publish-repo.sh            # add --dry-run to build and sign without uploading
-```
-It builds only packages that are newer than the published ones, signs them with your key (gpg asks for your passphrase), and uploads them. It refuses to publish uncommitted work, or a changed package whose version wasn't bumped.
-
-**Keys:** a new or lost key means changing `keyring/*.asc` and the fingerprint lists in `packages/felineos-keyring/PKGBUILD`, then bumping its `pkgrel` and publishing. A lost key goes into `_revoked`, not just deleted.
-
-### Themes
-**Settings → Colors** (or `felineos-theme set tuxedo`) switches the colors of Hyprland, Waybar, fuzzel, mako, kitty, the lock screen and the GTK accent, live.
-- A theme is a palette: `/usr/share/felineos/themes/*.palette` (a few named hex colors). To make your own, copy one, change the colors, and run `felineos-theme set /path/to/mine.palette`.
-- `felineos-theme` fills the palette into the templates in `/usr/share/felineos/theme-templates`. The default (Tabby) is generated into `/usr/share/felineos/config` when the package is built; your chosen theme goes to `~/.config/felineos/theme` and wins over it. `felineos-theme reset` goes back to Tabby.
-- **Colors from the wallpaper or one color:** Settings → Colors → *From the wallpaper* (or `felineos-theme from-wallpaper`) makes a theme from your wallpaper with matugen, and it follows when you change the wallpaper. *Pick a color…* builds a theme around one color: color wheel, eyedropper, or a hex code (`felineos-theme from-color ff8c42`). `felineos-theme from-image FILE` works with any picture.
-- In kitty only the background, text, cursor and selection follow the theme; the 16 terminal colors stay the same so `ls`, git and vim stay readable.
-
-### Ricing
-- **Hyprland:** `~/.config/hypr/hyprland.lua` loads the felineOS defaults with `dofile(...)`. Add your changes below that line and they override the defaults, while you still get theme updates.
-- **Waybar, fuzzel, mako, hyprlock:** copy the generated file from `/usr/share/felineos/config/<app>/` to `~/.config/<app>/` and edit your copy. Yours wins over every theme.
-- **Idle times** (dim 5 min, lock 10, screen off 11, suspend 30 only on battery: plugged in or a desktop PC it stays on, so downloads keep going): copy `/usr/share/felineos/config/hypr/hypridle.conf` to `~/.config/hypr/`.
-- **kitty:** copy `/etc/xdg/kitty/kitty.conf` to `~/.config/kitty/kitty.conf`.
-
-## Testing in a VM
-Boot the ISO in QEMU/virt-manager with **UEFI, Secure Boot off**. archiso images aren't signed for Secure Boot.
-Hyprland needs 3D acceleration: use a **Virtio** video device with **3D acceleration** on, and Spice display with **OpenGL** on.
-To test dual boot, install Windows 11 in a UEFI VM first (no TPM needed if you bypass its checks), shrink C:, then install felineOS "next to Windows".
-
-The live system logs in as user `feline` (password `feline`, shown on the lock screen; sudo needs no password) and starts Hyprland. It has a password because hyprlock hangs on accounts without one.
-In the background it guesses the timezone from your public IP (ipapi.co, fallback ip-api.com), retrying for 5 minutes so you have time to join Wi-Fi; offline it stays on UTC.
-
-## Display
-Resolution is automatic: Hyprland uses each monitor's native resolution (1080p, 1440p, 4K...).
-**TODO:** some high-refresh monitors report 60 Hz as their preferred mode; we still need an automatic "highest refresh rate at native resolution" step.
-To change resolution, refresh rate, scale or layout by hand: Settings → Displays (nwg-displays). It saves to `~/.config/hypr/monitors.lua`, which the felineOS defaults load automatically.
 
 ## Settings
 There is no desktop right-click menu (Hyprland has no desktop to click). Settings live in one menu, opened with **Super + I**, the gear in the top bar, a right-click on the cat button, or "Settings" in the app launcher:
@@ -157,17 +96,26 @@ Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default t
 | Super + L | Lock screen (if it ever hangs: Ctrl+Alt+F2, log in, run `felineos-lock --restart`, then Ctrl+Alt+F1) |
 | Super + Shift + E | Power menu (lock, log out, suspend, reboot, shut down) |
 
-## Layout
-- `archiso/`: the archiso profile, based on the official `releng` profile
-  - `profiledef.sh`: ISO name, label, boot modes
-  - `packages.x86_64`: packages included in the live system
-  - `airootfs/`: files copied into the live system
-- `packages/`: felineOS's own packages (PKGBUILD + `files/` laid out like the target system)
-  - `efiboot/`, `grub/`, `syslinux/`: boot menus
-- `assets/wallpapers/`: wallpaper sources (SVG). Re-render with `rsvg-convert -w 3840 -h 2160 black-cat.svg -o black-cat.png`
-- `build.sh`: builds the ISO
-- `scripts/publish-repo.sh`: publishes the signed `[felineos]` package repo
-- `keyring/`: the team's public package signing keys
+## Display
+Resolution is automatic: Hyprland uses each monitor's native resolution (1080p, 1440p, 4K...).
+**TODO:** some high-refresh monitors report 60 Hz as their preferred mode; we still need an automatic "highest refresh rate at native resolution" step.
+To change resolution, refresh rate, scale or layout by hand: Settings → Displays (nwg-displays). It saves to `~/.config/hypr/monitors.lua`, which the felineOS defaults load automatically.
+
+## Themes
+**Settings → Colors** (or `felineos-theme set tuxedo`) switches the colors of Hyprland, Waybar, fuzzel, mako, kitty, the lock screen and the GTK accent, live.
+- A theme is a palette: `/usr/share/felineos/themes/*.palette` (a few named hex colors). To make your own, copy one, change the colors, and run `felineos-theme set /path/to/mine.palette`.
+- Your chosen theme is saved in `~/.config/felineos/theme`; `felineos-theme reset` goes back to Tabby.
+- **Colors from the wallpaper or one color:** Settings → Colors → *From the wallpaper* (or `felineos-theme from-wallpaper`) makes a theme from your wallpaper with matugen, and it follows when you change the wallpaper. *Pick a color…* builds a theme around one color: color wheel, eyedropper, or a hex code (`felineos-theme from-color ff8c42`). `felineos-theme from-image FILE` works with any picture.
+- In kitty only the background, text, cursor and selection follow the theme; the 16 terminal colors stay the same so `ls`, git and vim stay readable.
+
+## Ricing
+- **Hyprland:** `~/.config/hypr/hyprland.lua` loads the felineOS defaults with `dofile(...)`. Add your changes below that line and they override the defaults, while you still get theme updates.
+- **Waybar, fuzzel, mako, hyprlock:** copy the generated file from `/usr/share/felineos/config/<app>/` to `~/.config/<app>/` and edit your copy. Yours wins over every theme.
+- **Idle times** (dim 5 min, lock 10, screen off 11, suspend 30 only on battery: plugged in or a desktop PC it stays on, so downloads keep going): copy `/usr/share/felineos/config/hypr/hypridle.conf` to `~/.config/hypr/`.
+- **kitty:** copy `/etc/xdg/kitty/kitty.conf` to `~/.config/kitty/kitty.conf`.
+
+## Building and helping out
+Building the ISO, testing it, the package repo and releases: see [DEVELOPING.md](DEVELOPING.md).
 
 ## Team
 - johnyyy4
