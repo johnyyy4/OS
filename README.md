@@ -71,7 +71,7 @@ There is no desktop right-click menu (Hyprland has no desktop to click). Setting
 | Power mode | power saver / balanced / performance |
 | Power | lock / log out / suspend / reboot / shut down |
 
-**Updates:** the pacman icon in the bar shows how many updates are waiting (checked hourly, right-click to check now). Click it to update everything (Arch and felineOS packages) in a terminal: type your password when asked. From a terminal: `sudo pacman -Syu`. Afterwards it checks that every program can still start (`felineos-check-libs`) and tells you if Arch is halfway through an update (then update again a few hours later).
+**Updates** (installed systems; the live USB doesn't update itself, the installer gets the newest packages): the pacman icon in the bar shows how many updates are waiting (checked hourly, right-click to check now). Click it to update everything (Arch and felineOS packages) in a terminal: type your password when asked. From a terminal: `sudo pacman -Syu`. Afterwards it checks that every program can still start (`felineos-check-libs`) and tells you if Arch is halfway through an update (then update again a few hours later).
 
 **Menus:** every felineOS menu (apps, Settings, Power, Wi-Fi...) is fuzzel, started through `felineos-menu`. If fuzzel can't start, you get a notification saying so instead of nothing happening.
 
