@@ -84,15 +84,37 @@ if [[ $BOOTMODE == uefi ]]; then
         erase     "Erase a whole disk and use it only for felineOS") || exit 0
 fi
 
-# Disk: every real disk except the USB we booted from.
-live_disk=""
-if src=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null); then
-    live_disk=$(lsblk -no PKNAME "$src" 2>/dev/null | head -1 || true)
+# Disk: every real disk except the USB stick (or DVD) we booted from.
+# With enough RAM, archiso copies the whole system into RAM and unmounts the
+# stick (copytoram), so its mount point can't be trusted: the stick is found by
+# the ISO's own UUID (archisosearchuuid= on the kernel command line). The
+# mounts cover the other ways of booting (Ventoy, GRUB loopback: img_dev).
+live_disks=" "
+add_live_disk() {  # a device on the stick (/dev/sdb, /dev/sdb1, Ventoy's dm) -> " /dev/sdb "
+    local name type
+    [[ -b $1 ]] || return 0
+    while read -r name type; do
+        if [[ $type == disk ]]; then live_disks+="$name "; fi
+    done < <(lsblk -lnspo NAME,TYPE "$1" 2>/dev/null)   # -s: the device and what it's on
+}
+iso_uuid=$(tr ' ' '\n' </proc/cmdline | sed -n 's/^archisosearchuuid=//p' | head -1 || true)
+if [[ -n $iso_uuid ]]; then
+    while read -r name uuid; do
+        if [[ $uuid == "$iso_uuid" ]]; then add_live_disk "$name"; fi
+    done < <(lsblk -nrpo NAME,UUID)
+fi
+for mnt in /run/archiso/bootmnt /run/archiso/img_dev; do
+    if src=$(findmnt -no SOURCE "$mnt" 2>/dev/null); then add_live_disk "$src"; fi
+done
+if [[ -n ${live_disks// /} ]]; then
+    echo "Live ISO (UUID ${iso_uuid:-?}) is on:${live_disks}- not offered" >>"$LOG"
+else
+    echo "Live ISO (UUID ${iso_uuid:-?}) is not on a disk (a DVD)" >>"$LOG"
 fi
 disks=()
 while read -r name size type model; do
     [[ $type == disk ]] || continue
-    [[ $name == "/dev/$live_disk" ]] && continue
+    [[ $live_disks == *" $name "* ]] && continue
     [[ $name =~ ^/dev/(zram|loop|sr) ]] && continue
     disks+=("$name" "$(numfmt --to=iec "$size")  ${model:-}")
 done < <(lsblk -dpnbo NAME,SIZE,TYPE,MODEL)
@@ -199,12 +221,17 @@ while :; do
         ask --msgbox "'$USERNAME' isn't a valid user name.\nUse lowercase letters, digits, '-' and '_', starting with a letter." 10 60
         continue
     fi
-    # Names the system uses itself: system users that exist here on the live USB
-    # (UID outside 1000-59999, e.g. root, http, nobody=65534), plus those that only the installed
-    # system gets (greetd's "greeter", git's "git"). useradd would fail on them,
-    # after the disk was already partitioned.
+    # Names the system uses itself: system users and groups that exist here on
+    # the live USB (ID outside 1000-59999, e.g. root, http, games, users, video,
+    # nobody=65534), plus those that only the installed system gets (greetd's
+    # "greeter", git's "git", GameMode's "gamemode"). useradd would fail on them
+    # (it also makes a group named like the user), after the disk was already
+    # partitioned. The live user's own "feline" (1000) is fine.
     uid=$(getent passwd "$USERNAME" | cut -d: -f3 || true)   # not found: getent fails
-    if [[ $USERNAME =~ ^(greeter|git)$ ]] || { [[ -n $uid ]] && (( uid < 1000 || uid >= 60000 )); }; then
+    gid=$(getent group "$USERNAME" | cut -d: -f3 || true)
+    if [[ $USERNAME =~ ^(greeter|git|gamemode)$ ]] \
+        || { [[ -n $uid ]] && (( uid < 1000 || uid >= 60000 )); } \
+        || { [[ -n $gid ]] && (( gid < 1000 || gid >= 60000 )); }; then
         ask --msgbox "'$USERNAME' is a name the system uses itself. Please pick another one." 8 60
         continue
     fi
@@ -242,20 +269,41 @@ $question" 20 76 || exit 0
 # --- 2. partitions -------------------------------------------------------------
 trap cleanup EXIT
 cleanup
-# Stop anything still using the disk (old swap, mounts, auto-mounted Windows drives).
-for p in $(lsblk -lnpo NAME "$DISK" | tail -n +2); do
+# Stop anything still using the disk (old swap, mounts, auto-mounted Windows
+# drives), deepest first: a volume before the partition it's on.
+for p in $(lsblk -lnpo NAME "$DISK" | tac); do
     swapoff "$p" 2>/dev/null || true
-    umount "$p" 2>/dev/null || true
+    umount -A "$p" 2>/dev/null || true
 done
 if [[ $MODE == erase ]]; then
+    # An old Linux install's LVM volumes are switched on at boot (and LUKS ones
+    # when unlocked in the file manager): they keep the old partitions busy.
+    # Close them, deepest first.
+    for dev in $(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 == "lvm" || $2 == "crypt" {print $1}' | tac); do
+        log "Closing $dev (an old volume on $DISK)"
+        dmsetup remove --retry "$dev" >>"$LOG" 2>&1 || true
+    done
+    udevadm settle
+    # Anything still using the disk? Then stop before erasing: Linux would keep
+    # using the old partitions and the new file systems would land in the
+    # wrong places.
+    busy=$(lsblk -rnpo NAME,TYPE,MOUNTPOINT "$DISK" | awk '($2 != "disk" && $2 != "part") || $3 != ""')
+    [[ -z $busy ]] || die "$DISK is still in use, so it can't be erased safely. Nothing was changed.\n\n$(lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS "$DISK")\n\nClose what's using it (or reboot the live USB) and try again."
     log "Wiping $DISK"
+    # Old signatures inside the partitions too (file systems, LVM, RAID), so
+    # nothing old is found again in the new partitions.
+    for p in $(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 == "part" {print $1}'); do
+        wipefs -af "$p" >>"$LOG" 2>&1 || true
+    done
     wipefs -af "$DISK" >>"$LOG" 2>&1
     sgdisk --zap-all "$DISK" >>"$LOG" 2>&1
     # One layout for both boot modes: BIOS boot for GRUB on old PCs, EFI for UEFI.
     sgdisk -n1:0:+1M   -t1:EF02 -c1:"BIOS boot" \
            -n2:0:+512M -t2:EF00 -c2:"EFI" \
            -n3:0:0     -t3:8300 -c3:"felineOS" "$DISK" >>"$LOG" 2>&1
-    partprobe "$DISK" 2>/dev/null || true
+    # If Linux can't switch to the new partitions, formatting would hit the old ones.
+    partprobe "$DISK" >>"$LOG" 2>&1 \
+        || die "$DISK was erased, but Linux couldn't load its new partitions (something still uses the disk). Reboot the live USB and install again."
     udevadm settle
     ESP=$(part "$DISK" 2)
     ROOT=$(part "$DISK" 3)
