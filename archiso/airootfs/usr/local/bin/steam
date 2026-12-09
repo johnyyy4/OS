@@ -5,10 +5,12 @@
 # Installed on the live system by hand (sudo pacman -S steam): run it.
 [[ -x /usr/bin/steam ]] && exec /usr/bin/steam "$@"
 
-msg="Steam isn't on the live USB. Install felineOS (app menu → Install felineOS) and Steam comes with it."
+# Short: notifications show 3 lines at most.
+title="No Steam on the live USB"
+msg="Install felineOS (app menu) and Steam comes with it."
 if [[ -t 1 ]]; then
-    echo "$msg"
+    echo "$title. $msg"
 else
-    notify-send -a felineOS -i steam "Steam" "$msg" 2>/dev/null || echo "$msg" >&2
+    notify-send -a felineOS "$title" "$msg" 2>/dev/null || echo "$title. $msg" >&2
 fi
 exit 1

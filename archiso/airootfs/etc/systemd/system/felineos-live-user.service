@@ -8,7 +8,10 @@ After=systemd-sysusers.service
 Type=oneshot
 RemainAfterExit=yes
 # -m copies /etc/skel, so the live session gets the same defaults an installed system will.
-ExecStart=/usr/bin/useradd -m -G wheel,video,audio,input,gamemode -s /bin/bash -c "felineOS live" feline
+# Only groups that exist on the live USB: GameMode (felineos-gaming) is installed by
+# felineos-install, not on the live USB, and a missing group makes useradd fail,
+# so there's no live user and the desktop never starts.
+ExecStart=/usr/bin/useradd -m -G wheel,video,audio,input -s /bin/bash -c "felineOS live" feline
 # Password "feline" (shown on the lock screen). Not empty: hyprlock hangs forever
 # on an account without a password (PAM says yes before it asks, and the unlock
 # gets lost), which froze the live session at the first Super+L.
