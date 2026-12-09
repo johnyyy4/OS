@@ -26,7 +26,7 @@ In the background it guesses the timezone from your public IP (ipapi.co, fallbac
 ISOs are GitHub pre-releases named `iso-YYYY.MM.DD`, with a checksum and a GPG signature (see Download in the README).
 
 1. `sudo ./build.sh`, then boot the new ISO in a VM and check: the desktop starts by itself, Super+Space, Super+I, Super+L (unlock with `feline`), Super+G (Steam notice). `build.sh`'s own check doesn't catch everything (a missing live user once broke the whole desktop).
-2. GitHub allows at most **2 GiB per file**: the ISO must stay under 2147483648 bytes. That's why the squashfs uses zstd level 22, docs and man pages aren't extracted on the live ISO (`NoExtract` in `archiso/pacman.conf`, build only), and Steam (`felineos-gaming`) isn't on it (the installer installs it).
+2. GitHub allows at most **2 GiB per file**: the ISO must stay under 2147483648 bytes. `build.sh` checks it. That's why the squashfs uses zstd level 22, the live ISO leaves out files it never uses (docs, man pages, translations, C headers, unused JetBrains Mono styles: `NoExtract` in `archiso/pacman.conf`, build only; installed systems get everything), and Steam (`felineos-gaming`) isn't on it (the installer installs it).
 3. Checksum, signature (your felineOS key; gpg asks for your passphrase) and the release:
 ```sh
 cd out

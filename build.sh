@@ -9,6 +9,7 @@
 #   4. Check that every program in the ISO can start (felineos-check-libs): Arch
 #      is a rolling release, and an ISO built while a library update is only half
 #      published ships broken programs (2026-12-07: fuzzel, i.e. every menu).
+#   5. Check that the ISO fits on GitHub (at most 2 GiB per file)
 set -euo pipefail
 
 cd "$(dirname "$(readlink -f "$0")")"
@@ -68,6 +69,15 @@ fi
 # Drop the multi-GB work dir and hand the results back to the user who ran sudo.
 rm -rf work "$ROOT/build"
 chown -R "$SUDO_UID:$SUDO_GID" out repo
+
+# --- 5. Small enough for GitHub? -----------------------------------------------
+LIMIT=2147483648   # GitHub Releases: at most 2 GiB per file
+size=$(stat -c %s "$iso")
 echo
-echo "Done. ISO:"
+if (( size >= LIMIT )); then
+    echo "TOO BIG FOR GITHUB: $iso is $(numfmt --to=iec-i --suffix=B "$size"), the limit is 2 GiB." >&2
+    echo "It works on a USB stick, but it can't be published. Make it smaller first (DEVELOPING.md)." >&2
+    exit 1
+fi
+echo "Done. ISO ($(numfmt --to=iec-i --suffix=B $(( LIMIT - size ))) under GitHub's 2 GiB limit):"
 ls -lh "$iso"
