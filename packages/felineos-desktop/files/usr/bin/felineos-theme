@@ -35,23 +35,40 @@ KEYS=(name base surface muted text subtext accent accent2 urgent shadow gtk_acce
 
 die() { echo "felineos-theme: $*" >&2; exit 1; }
 
+# Print a palette's KEY=VALUE lines, reading it as plain data: a palette is
+# never run as a script (people share palettes, and a file name or a shared
+# palette must not be able to run commands). Values may be "quoted" or
+# 'quoted'; # starts a comment outside quotes.
+palette_values() {
+    local line re='^[[:space:]]*([a-z0-9_]+)=("([^"]*)"|'"'"'([^'"'"']*)'"'"'|([^[:space:]#"'"'"']*))[[:space:]]*(#.*)?$'
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        [[ $line =~ $re ]] || continue
+        printf '%s=%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}${BASH_REMATCH[4]}${BASH_REMATCH[5]}"
+    done < "$1"
+}
+
+# The name= of a palette file.
+palette_name() {
+    palette_values "$1" 2>/dev/null | sed -n 's/^name=//p' | tail -n 1
+}
+
 # Load a palette into the P associative array, checking every key.
 declare -A P
 load_palette() {
-    local file=$1 key
-    [[ -f $file ]] || die "no such palette: $file"
-    # Run the palette in a subshell so it can't touch our variables, and print
-    # only the known keys.
-    local values
-    values=$(env -i bash -c 'set -e; source "$1"; for k in "${@:2}"; do printf "%s=%s\n" "$k" "${!k-}"; done' _ "$file" "${KEYS[@]}") \
-        || die "can't read palette $file"
-    while IFS='=' read -r key value; do P[$key]=$value; done <<<"$values"
+    local file=$1 key value values
+    [[ -f $file && -r $file ]] || die "no such palette: $file"
+    values=$(palette_values "$file") || die "can't read palette $file"
+    P=()
+    while IFS='=' read -r key value; do
+        [[ " ${KEYS[*]} " == *" $key "* ]] && P[$key]=$value
+    done <<<"$values"
     for key in "${KEYS[@]}"; do
         case $key in
-            name)       [[ -n ${P[name]} && ${P[name]} != *[\"\\]* ]] || die "$file: bad name" ;;
-            gtk_accent) [[ ${P[gtk_accent]} =~ ^(blue|teal|green|yellow|orange|red|pink|purple|slate)$ ]] \
+            name)       [[ -n ${P[name]:-} && ${P[name]} != *[\"\\]* && ${P[name]} != *[[:cntrl:]]* ]] || die "$file: bad name" ;;
+            gtk_accent) [[ ${P[gtk_accent]:-} =~ ^(blue|teal|green|yellow|orange|red|pink|purple|slate)$ ]] \
                             || die "$file: gtk_accent must be blue, teal, green, yellow, orange, red, pink, purple or slate" ;;
-            *)          [[ ${P[$key]} =~ ^[0-9a-fA-F]{6}$ ]] || die "$file: $key must be 6 hex digits (RRGGBB), got '${P[$key]}'" ;;
+            *)          [[ ${P[$key]:-} =~ ^[0-9a-fA-F]{6}$ ]] || die "$file: $key must be 6 hex digits (RRGGBB), got '${P[$key]:-}'" ;;
         esac
     done
 }
@@ -125,7 +142,7 @@ def gtk_accent:
     end;
 ($scheme == "scheme-monochrome") as $mono
 | (if $mono then .colors.primary | hex else .palettes.primary["70"].color | ltrimstr("#") end) as $accent
-| "# Made by felineos-theme from \($source). Run felineos-theme again to change it.",
+| "# Made by felineos-theme from \($source | gsub("[[:cntrl:]]"; "?")). Run felineos-theme again to change it.",
   "name=\"\($name)\"",
   "base=\(.colors.surface | hex)",
   "surface=\(.colors.surface_container_high | hex)",
@@ -238,8 +255,8 @@ saved_palette() {
         Wallpaper|Picture|"Custom #"*) [[ -f $GENERATED ]] && { echo "$GENERATED"; return 0; } ;;
     esac
     for f in "$THEMES"/*.palette; do
-        name=$(env -i bash -c 'source "$1"; echo "$name"' _ "$f" 2>/dev/null) || continue
-        [[ $name == "$cur" ]] && { echo "$f"; return 0; }
+        name=$(palette_name "$f")
+        [[ -n $name && $name == "$cur" ]] && { echo "$f"; return 0; }
     done
     return 1
 }
@@ -281,7 +298,8 @@ cmd_menu() {
     local files=() labels=() f name cur idx hex
     cur=$(current)
     for f in "$THEMES"/*.palette; do
-        name=$(env -i bash -c 'source "$1"; echo "$name"' _ "$f" 2>/dev/null) || continue
+        name=$(palette_name "$f")
+        [[ -n $name ]] || continue
         files+=("$f")
         if [[ $name == "$cur" ]]; then labels+=("󰏘  $name  (current)"); else labels+=("󰏘  $name"); fi
     done

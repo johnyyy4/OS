@@ -21,12 +21,24 @@ saved_profiles() {
     local uuid type
     while IFS=: read -r uuid type; do
         [[ $type == 802-11-wireless ]] || continue
-        [[ $(nmcli -g 802-11-wireless.ssid connection show uuid "$uuid" 2>/dev/null) == "$1" ]] && echo "$uuid"
+        # --escape no: otherwise nmcli prints "Cafe\: Free" for "Cafe: Free".
+        [[ $(nmcli --escape no -g 802-11-wireless.ssid connection show uuid "$uuid" 2>/dev/null) == "$1" ]] && echo "$uuid"
     done < <(nmcli -t -f UUID,TYPE connection show)
 }
 
 # Strips "Error: " and nmcli's hints so the notification stays short.
 short_error() { sed -n '1{s/^Error: //;p}' <<<"$1"; }
+
+# nmcli's error for a wrong or missing password (not for "out of range" etc.).
+password_error() { [[ $1 == *"Secrets were required"* ]]; }
+
+# A Wi-Fi password as a line of nmcli's passwd-file. Every byte is written as an
+# octal escape: nmcli unescapes '\' and trims spaces at the ends otherwise.
+psk_line() {
+    local LC_ALL=C pw=$1 out="" i
+    for (( i = 0; i < ${#pw}; i++ )); do printf -v out '%s\\%03o' "$out" "'${pw:i:1}"; done
+    printf '802-11-wireless-security.psk:%s\n' "$out"
+}
 
 connect() {
     local ssid=$1 security=$2 uuid out pw
@@ -36,7 +48,10 @@ connect() {
         exec nm-connection-editor
     fi
 
-    # Known network: just bring the saved profile up.
+    # Known network: bring the saved profile up. Only a wrong password asks
+    # for the new one, which NetworkManager then saves in the same profile, so
+    # your other settings for this network stay. Other failures (out of range,
+    # router not answering) keep the profile as it is.
     mapfile -t uuids < <(saved_profiles "$ssid")
     if (( ${#uuids[@]} )); then
         notify "Connecting to $ssid…"
@@ -44,8 +59,24 @@ connect() {
             notify "Connected to $ssid"
             return
         fi
-        # Most likely the password changed: forget it and ask again below.
-        for uuid in "${uuids[@]}"; do nmcli connection delete uuid "$uuid" >/dev/null 2>&1; done
+        if ! password_error "$out"; then
+            notify "Couldn't connect to $ssid" "$(short_error "$out")"
+            return
+        fi
+        pw=$(menu --password --prompt-only "New password for $ssid: ") || return
+        [[ -n $pw ]] || return
+        notify "Connecting to $ssid…"
+        # The password goes in through a pipe (passwd-file), never the command
+        # line. Not --ask: nmcli would put the old password in front of it.
+        if out=$(nmcli --wait 30 connection up uuid "${uuids[0]}" passwd-file <(psk_line "$pw") 2>&1); then
+            notify "Connected to $ssid"
+        elif password_error "$out" || [[ $out == *"Timeout expired"* ]]; then
+            # A wrong password: nmcli keeps offering it until the timeout.
+            notify "Couldn't connect to $ssid" "Is the password right? Pick the network again to retry."
+        else
+            notify "Couldn't connect to $ssid" "$(short_error "$out")"
+        fi
+        return
     fi
 
     # The password goes to nmcli on stdin (--ask), never on its command line,

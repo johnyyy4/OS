@@ -105,7 +105,15 @@ cmd_menu() {
         pick=${files[idx-1]}
     fi
     [[ -n $pick ]] || exit 0
-    if [[ $pick == "$DEFAULT" ]]; then cmd_reset; else cmd_set "$pick" || { notify-send -a felineOS "Wallpaper" "Not a PNG, JPEG or WebP picture."; exit 1; }; fi
+    if [[ $pick == "$DEFAULT" ]]; then
+        cmd_reset
+    elif is_image "$(realpath -e -- "$pick" 2>/dev/null)"; then
+        cmd_set "$pick"
+    else
+        # Checked here: cmd_set's error would end the script before any message.
+        notify-send -a felineOS "Wallpaper" "${pick##*/} isn't a PNG, JPEG or WebP picture." || true
+        exit 1
+    fi
 
     # Offer to match the colors (unless they already follow the wallpaper).
     [[ $(felineos-theme current 2>/dev/null) != Wallpaper ]] || exit 0

@@ -16,8 +16,23 @@ SIGNAL=8   # Waybar module "custom/update" has "signal": 8
 
 refresh_bar() { pkill -RTMIN+$SIGNAL -x waybar 2>/dev/null || true; }
 
+# The live USB runs from RAM: updating it would fill that RAM, and a kernel
+# update deletes the running kernel's modules (then the installer can't even
+# load btrfs). Updates are for installed systems: the installer puts the newest
+# packages on them anyway.
+is_live() { [[ -d /run/archiso ]]; }
+live_notice() {
+    notify-send -a felineOS "No updates on the live USB" "Install felineOS (app menu): it gets the newest versions of everything." 2>/dev/null \
+        || echo "No updates on the live USB: install felineOS, it gets the newest versions of everything." >&2
+}
+
 status() {
     local list count rc
+    if is_live; then
+        # Empty text hides the Waybar button.
+        jq -cn '{text: "", tooltip: "", class: "live"}'
+        return
+    fi
     list=$(checkupdates 2>/dev/null); rc=$?
     # checkupdates: 0 = updates, 2 = none, anything else = couldn't check (offline).
     case $rc in
@@ -63,6 +78,8 @@ run() {
 }
 
 case ${1:-open} in
+    open|run)
+        if is_live; then live_notice; exit 0; fi ;;&
     open)
         # One update window at a time.
         if hyprctl clients -j 2>/dev/null | jq -e 'any(.[]; .class == "felineos-update")' >/dev/null; then

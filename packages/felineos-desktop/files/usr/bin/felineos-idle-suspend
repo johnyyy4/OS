@@ -3,14 +3,12 @@
 # Called by hypridle (/usr/share/felineos/config/hypr/hypridle.conf). Desktop PCs
 # and plugged-in laptops stay on (locked, screen off), so Steam downloads and
 # other long jobs keep running.
-shopt -s nullglob
-battery=0
-for ps in /sys/class/power_supply/*; do
-    [[ $(<"$ps/type") == Battery && $(<"$ps/scope" 2>/dev/null) != Device ]] && battery=1
-    # Mains, or USB-C power delivery, plugged in.
-    if [[ $(<"$ps/type") == Mains || $(<"$ps/type") == USB* ]] && [[ $(<"$ps/online" 2>/dev/null) == 1 ]]; then
-        exit 0
-    fi
-done
-(( battery )) || exit 0    # no battery: a desktop PC
-exec systemctl suspend
+#
+# systemd-ac-power answers "on AC power?": yes when a charger (or USB-C power) is
+# plugged in, and also when there is no battery at all (a desktop PC). Batteries
+# of devices (wireless mice, game controllers) don't count. Only a clear "no"
+# suspends: if it can't tell, the computer stays on.
+if [[ $(systemd-ac-power -v 2>/dev/null) == no ]]; then
+    exec systemctl suspend
+fi
+exit 0

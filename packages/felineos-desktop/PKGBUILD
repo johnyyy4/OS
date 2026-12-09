@@ -2,8 +2,8 @@
 # felineOS Hyprland desktop: pulls in the desktop apps and installs the default
 # "Tabby" theme as system-wide defaults in /etc/xdg (users override in ~/.config).
 pkgname=felineos-desktop
-pkgver=0.8.0
-pkgrel=2
+pkgver=0.8.1
+pkgrel=1
 pkgdesc="felineOS Hyprland desktop: default configs, Tabby theme and wallpapers"
 arch=('any')
 url="https://github.com/johnyyy4/OS"
@@ -28,6 +28,15 @@ depends=(
     nwg-displays nwg-look adw-gtk-theme
     pipewire pipewire-alsa pipewire-pulse wireplumber
     noto-fonts noto-fonts-emoji ttf-jetbrains-mono-nerd
+)
+# Config files people may edit: an update never overwrites your changes (the
+# new version is saved next to it as .pacnew instead).
+backup=(
+    etc/makepkg.conf.d/felineos.conf
+    etc/profile.d/felineos-xdg.sh
+    etc/skel/.config/hypr/hyprland.lua
+    etc/ufw/applications.d/felineos-steam
+    etc/xdg/kitty/kitty.conf
 )
 
 package() {
