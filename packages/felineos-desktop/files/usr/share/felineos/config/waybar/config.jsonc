@@ -9,7 +9,8 @@
     "spacing": 6,
 
     "modules-left": ["custom/cat", "hyprland/workspaces"],
-    "modules-center": ["clock"],
+    // The center is free for the dynamic island (felineos-island), which shows the time.
+    "modules-center": [],
     "modules-right": ["tray", "custom/update", "pulseaudio", "network", "battery", "custom/settings", "custom/power"],
 
     "custom/cat": {

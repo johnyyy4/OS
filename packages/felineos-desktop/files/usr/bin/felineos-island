@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# felineos-island: start the dynamic island (the pill at the top of the screen,
+# /usr/share/felineos/island/shell.qml) in the current theme's colors.
+# What it shows: ~/.config/felineos/island/island.conf, or the default
+# /usr/share/felineos/island/island.conf (copy it to start your own).
+# A ~/.config/felineos/island/shell.qml of your own replaces the whole island.
+#
+#   felineos-island            start it (at login; restarts a running one)
+#   felineos-island --stop     stop it
+pkill -f '^qs -p [^ ]*/felineos/island/shell\.qml$' 2>/dev/null || true
+[[ ${1:-} == --stop ]] && exit 0
+
+felineos-theme refresh 2>/dev/null || true    # after felineOS updates, see felineos-theme
+shell=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/island/shell.qml
+[[ -f $shell ]] || shell=/usr/share/felineos/island/shell.qml
+FELINEOS_ISLAND_COLORS=$(felineos-theme path island/colors.json)
+export FELINEOS_ISLAND_COLORS
+exec qs -p "$shell"

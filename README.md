@@ -73,6 +73,8 @@ There is no desktop right-click menu (Hyprland has no desktop to click). Setting
 
 **Updates** (installed systems; the live USB doesn't update itself, the installer gets the newest packages): the pacman icon in the bar shows how many updates are waiting (checked hourly, right-click to check now). Click it to update everything (Arch and felineOS packages) in a terminal: type your password when asked. From a terminal: `sudo pacman -Syu`. Afterwards it checks that every program can still start (`felineos-check-libs`) and tells you if Arch is halfway through an update (then update again a few hours later).
 
+**Dynamic island:** the pill in the middle of the top bar shows the time, CPU usage, CPU temperature, RAM in use and the CPU fan speed (temperature and fan only if your PC has those sensors). Point at it to open it: the date, and each item with details and a meter. It hides during fullscreen games. To choose what it shows, or add your own items (any command, e.g. battery or free disk space), copy `/usr/share/felineos/island/island.conf` to `~/.config/felineos/island/island.conf` and edit it: the file explains how, and changes show within 2 seconds.
+
 **Menus:** every felineOS menu (apps, Settings, Power, Wi-Fi...) is fuzzel, started through `felineos-menu`. If fuzzel can't start, you get a notification saying so instead of nothing happening.
 
 **Games:** fullscreen games get direct scanout (lower input lag) and VRR/FreeSync. If a fullscreen game flickers, add `hl.config({ render = { direct_scanout = 0 } })` to your `~/.config/hypr/hyprland.lua`.
@@ -102,7 +104,7 @@ Resolution is automatic: Hyprland uses each monitor's native resolution (1080p, 
 To change resolution, refresh rate, scale or layout by hand: Settings → Displays (nwg-displays). It saves to `~/.config/hypr/monitors.lua`, which the felineOS defaults load automatically.
 
 ## Themes
-**Settings → Colors** (or `felineos-theme set tuxedo`) switches the colors of Hyprland, Waybar, fuzzel, mako, kitty, the lock screen and the GTK accent, live.
+**Settings → Colors** (or `felineos-theme set tuxedo`) switches the colors of Hyprland, Waybar, the dynamic island, fuzzel, mako, kitty, the lock screen and the GTK accent, live.
 - A theme is a palette: `/usr/share/felineos/themes/*.palette` (a few named hex colors). To make your own, copy one, change the colors, and run `felineos-theme set /path/to/mine.palette`.
 - Your chosen theme is saved in `~/.config/felineos/theme`; `felineos-theme reset` goes back to Tabby.
 - **Colors from the wallpaper or one color:** Settings → Colors → *From the wallpaper* (or `felineos-theme from-wallpaper`) makes a theme from your wallpaper with matugen, and it follows when you change the wallpaper. *Pick a color…* builds a theme around one color: color wheel, eyedropper, or a hex code (`felineos-theme from-color ff8c42`). `felineos-theme from-image FILE` works with any picture.

@@ -113,6 +113,9 @@ reload_apps() {
         pkill -x mako || true
         hyprctl dispatch 'hl.dsp.exec_cmd("felineos-mako")' >/dev/null 2>&1 || true
     fi
+    if pgrep -f '^qs -p [^ ]*/felineos/island/shell\.qml$' >/dev/null; then
+        hyprctl dispatch 'hl.dsp.exec_cmd("felineos-island")' >/dev/null 2>&1 || true
+    fi
     pkill -USR1 -x kitty 2>/dev/null || true    # kitty re-reads its config
 }
 

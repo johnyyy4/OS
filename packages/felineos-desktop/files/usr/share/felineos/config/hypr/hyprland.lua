@@ -70,6 +70,9 @@ hl.on("hyprland.start", function ()
     -- Bar and notifications in the current theme (or the user's own ~/.config/waybar, mako).
     hl.exec_cmd("felineos-waybar")
     hl.exec_cmd("felineos-mako")
+    -- Dynamic island: time + CPU, temperature, RAM, fan at the top center
+    -- (what it shows: ~/.config/felineos/island/island.conf, see felineos-island).
+    hl.exec_cmd("felineos-island")
     hl.exec_cmd("systemctl --user start hyprpolkitagent")
     -- Idle: dim, lock, screen off, suspend (/usr/share/felineos/config/hypr/hypridle.conf).
     -- Not on the live USB: it would suspend in the middle of a long install.

@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""felineos-island-stats: the data behind the felineOS dynamic island.
+
+Prints one JSON line every 2 seconds for the island (shell.qml) to show:
+  {"items": [{"id": "cpu", "icon": "...", "text": "12%", "label": "CPU",
+              "detail": "4 cores", "level": 0.12}, ...]}
+"level" (0..1, optional) draws a small bar in the opened island.
+The first line is {"colors": {...}}: the current theme's colors.
+
+Which items, in which order: island.conf, the user's own
+~/.config/felineos/island/island.conf if it exists, otherwise
+/usr/share/felineos/island/island.conf. Read again when it changes.
+
+Usage: felineos-island-stats [--once] [COLORS_JSON]
+"""
+import glob
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+
+INTERVAL = 2.0
+SYSTEM_CONF = "/usr/share/felineos/island/island.conf"
+USER_CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                         "felineos/island/island.conf")
+
+# Nerd Font icons (Material Design range, written as escapes on purpose).
+ICON = {
+    "clock": "\U000F0150",
+    "cpu": "\U000F061A",
+    "temp": "\U000F050F",
+    "ram": "\U000F035B",
+    "fan": "\U000F0210",
+}
+BUILTIN = set(ICON)
+
+
+def warn(msg):
+    print(f"felineos-island-stats: {msg}", file=sys.stderr, flush=True)
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+# --- config -------------------------------------------------------------------
+class Config:
+    def __init__(self):
+        self.path = None
+        self.stamp = None
+        self.items = []  # ("builtin", name) or ("command", icon, seconds, cmd)
+
+    def current_path(self):
+        return USER_CONF if os.path.isfile(USER_CONF) else SYSTEM_CONF
+
+    def reload_if_changed(self):
+        path = self.current_path()
+        try:
+            st = os.stat(path)
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        if path == self.path and stamp == self.stamp:
+            return False
+        self.path, self.stamp = path, stamp
+        self.items = self.parse(path) if stamp else [("builtin", n) for n in ("clock", "cpu", "temp", "ram", "fan")]
+        return True
+
+    @staticmethod
+    def parse(path):
+        items = []
+        try:
+            lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+        except OSError as e:
+            warn(f"can't read {path}: {e}")
+            return items
+        for n, line in enumerate(lines, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            word = line.split(None, 1)[0]
+            if word in BUILTIN:
+                items.append(("builtin", word))
+            elif word == "item":
+                # item ICON SECONDS COMMAND...
+                parts = line.split(None, 3)
+                try:
+                    secs = max(1.0, float(parts[2]))
+                    items.append(("command", parts[1], secs, parts[3]))
+                except (IndexError, ValueError):
+                    warn(f"{path}:{n}: expected 'item ICON SECONDS COMMAND', got: {line}")
+            else:
+                warn(f"{path}:{n}: unknown item '{word}'")
+        return items
+
+
+# --- built-in readers ---------------------------------------------------------
+class Cpu:
+    def __init__(self):
+        self.prev = None
+        self.cores = os.cpu_count() or 1
+
+    def sample(self):
+        line = read("/proc/stat")
+        if not line:
+            return None
+        f = [int(x) for x in line.splitlines()[0].split()[1:]]
+        idle = f[3] + (f[4] if len(f) > 4 else 0)  # idle + iowait
+        total = sum(f[:8])                          # guest time is already in user/nice
+        prev, self.prev = self.prev, (idle, total)
+        if prev is None or total == prev[1]:
+            return None
+        return max(0.0, min(1.0, 1 - (idle - prev[0]) / (total - prev[1])))
+
+    def item(self):
+        use = self.sample()
+        if use is None:
+            return None
+        return {"text": f"{round(use * 100)}%", "label": "CPU",
+                "detail": f"{round(use * 100)}% of {self.cores} threads", "level": use}
+
+
+def ram_item():
+    info = {}
+    for line in (read("/proc/meminfo") or "").splitlines():
+        key, _, rest = line.partition(":")
+        info[key] = int(rest.split()[0]) * 1024
+    total, avail = info.get("MemTotal"), info.get("MemAvailable")
+    if not total or avail is None:
+        return None
+    used = total - avail
+    gib = 1024 ** 3
+    return {"text": f"{used / gib:.1f}G", "label": "RAM",
+            "detail": f"{used / gib:.1f} of {total / gib:.1f} GiB", "level": used / total}
+
+
+def hwmons():
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        yield d, read(f"{d}/name") or ""
+
+
+class Sensors:
+    """Find the CPU temperature and CPU fan once; boards without them get no item."""
+    CPU_TEMP = {  # hwmon name -> preferred labels (first found wins)
+        "k10temp": ["Tctl", "Tdie"],
+        "zenpower": ["Tdie", "Tctl"],
+        "coretemp": ["Package id 0"],
+        "cpu_thermal": [None],         # ARM boards
+    }
+    GPU = {"amdgpu", "nouveau", "nvidia", "radeon", "i915", "xe"}
+
+    def __init__(self):
+        self.temp_path = self.find_temp()
+        self.fan_path, self.fan_label = self.find_fan()
+
+    def find_temp(self):
+        found = {}
+        for d, name in hwmons():
+            if name not in self.CPU_TEMP:
+                continue
+            for inp in sorted(glob.glob(f"{d}/temp*_input")):
+                label = read(inp.replace("_input", "_label"))
+                for want in self.CPU_TEMP[name]:
+                    if want is None or label == want:
+                        found.setdefault((name, want), inp)
+        for name, wants in self.CPU_TEMP.items():
+            for want in wants:
+                if (name, want) in found:
+                    return found[(name, want)]
+        return None
+
+    def find_fan(self):
+        fans = []
+        for d, name in hwmons():
+            if name in self.GPU:
+                continue
+            for inp in sorted(glob.glob(f"{d}/fan*_input")):
+                label = (read(inp.replace("_input", "_label")) or "").strip()
+                # A board's unused headers read 0 all the time: skip those that
+                # can't even be read; a stopped fan still counts.
+                if read(inp) is None:
+                    continue
+                score = 2 if "cpu" in label.lower() else 1
+                fans.append((-score, inp, label))
+        if not fans:
+            return None, None
+        fans.sort()
+        return fans[0][1], fans[0][2]
+
+    def temp_item(self):
+        if not self.temp_path:
+            return None
+        v = read(self.temp_path)
+        if v is None or not v.lstrip("-").isdigit():
+            return None
+        c = int(v) / 1000
+        return {"text": f"{round(c)}°", "label": "CPU temp",
+                "detail": f"{c:.1f} °C", "level": max(0.0, min(1.0, c / 100))}
+
+    def fan_item(self):
+        if not self.fan_path:
+            return None
+        v = read(self.fan_path)
+        if v is None or not v.isdigit():
+            return None
+        return {"text": f"{int(v)}", "label": "Fan",
+                "detail": f"{int(v)} rpm" + (f" ({self.fan_label})" if self.fan_label else "")}
+
+
+def clock_item():
+    now = time.localtime()
+    return {"text": time.strftime("%H:%M", now), "label": "Time",
+            "detail": time.strftime("%a %d %b", now)}
+
+
+# --- the user's own items ----------------------------------------------------
+class Commands:
+    """Runs each 'item' command every SECONDS (at most 5 s each); keeps the last output."""
+    def __init__(self):
+        self.cache = {}  # (icon, secs, cmd) -> (time, text)
+
+    def item(self, icon, secs, cmd, now):
+        key = (icon, secs, cmd)
+        last = self.cache.get(key)
+        if last is None or now - last[0] >= secs:
+            try:
+                out = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True,
+                                     timeout=5, stdin=subprocess.DEVNULL).stdout
+                text = (out.strip().splitlines() or [""])[0][:60]
+            except (subprocess.TimeoutExpired, OSError) as e:
+                warn(f"item '{cmd}': {e}")
+                text = last[1] if last else ""
+            last = (now, text)
+            self.cache[key] = last
+        if not last[1]:
+            return None  # empty output hides the item
+        return {"text": last[1], "label": "", "detail": ""}
+
+
+def colors(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a != "--once"]
+    once = "--once" in sys.argv[1:]
+    if args:
+        print(json.dumps({"colors": colors(args[0])}), flush=True)
+
+    conf, cpu, cmds = Config(), Cpu(), Commands()
+    sensors = Sensors()
+    builtin = {"clock": clock_item, "cpu": cpu.item, "ram": ram_item,
+               "temp": sensors.temp_item, "fan": sensors.fan_item}
+    cpu.sample()
+    time.sleep(0.5 if once else 0.2)  # a first CPU reading needs two samples
+    while True:
+        conf.reload_if_changed()
+        now = time.monotonic()
+        items = []
+        for i, entry in enumerate(conf.items):
+            if entry[0] == "builtin":
+                it = builtin[entry[1]]()
+                if it:
+                    it.update(id=entry[1], icon=ICON[entry[1]])
+            else:
+                _, icon, secs, cmd = entry
+                it = cmds.item(icon, secs, cmd, now)
+                if it:
+                    it.update(id=f"item{i}", icon=icon)
+            if it:
+                items.append(it)
+        try:
+            print(json.dumps({"items": items}, ensure_ascii=False), flush=True)
+        except BrokenPipeError:
+            return
+        if once:
+            return
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
