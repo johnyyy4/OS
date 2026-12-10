@@ -108,6 +108,8 @@ hl.on("hyprland.start", function ()
     -- Dynamic island: time + CPU, temperature, RAM, fan at the top center
     -- (what it shows: ~/.config/felineos/island/island.conf, see felineos-island).
     hl.exec_cmd("felineos-island")
+    -- felineOS panel (power button in the bar), started hidden so it opens at once.
+    hl.exec_cmd("felineos-panel start")
     hl.exec_cmd("systemctl --user start hyprpolkitagent")
     -- Idle: dim, lock, screen off, suspend (/usr/share/felineos/config/hypr/hypridle.conf).
     -- Not on the live USB: it would suspend in the middle of a long install.
@@ -375,3 +377,25 @@ hl.window_rule({
     },
     no_focus = true,
 })
+
+
+---------------------------
+---- PERFORMANCE+ MODE ----
+---------------------------
+
+-- Power mode "Performance+" (felineos-powermode, the felineOS panel): a light
+-- desktop for more FPS. No blur, shadows, animations or rounded corners.
+-- It stays on until another power mode is picked.
+local stateHome = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
+if fileExists(stateHome .. "/felineos/performance-plus") then
+    hl.config({
+        decoration = {
+            rounding         = 0,
+            active_opacity   = 1.0,
+            inactive_opacity = 1.0,
+            shadow = { enabled = false },
+            blur   = { enabled = false },
+        },
+        animations = { enabled = false },
+    })
+end

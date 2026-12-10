@@ -14,7 +14,7 @@ items=(
     "󰏘  Colors (theme, from the wallpaper, pick a color)|felineos-theme"
     "󰉼  Appearance (GTK theme, icons, cursor, fonts)|nwg-look"
     "󰛳  Network connections (advanced)|nm-connection-editor"
-    "󰓅  Power mode (saver, balanced, performance)|felineos-powermode"
+    "󰓅  Power mode (saver, balanced, performance, performance+)|felineos-powermode"
     "󰐥  Power|felineos-power"
 )
 

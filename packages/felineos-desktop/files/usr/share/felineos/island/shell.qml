@@ -184,7 +184,7 @@ ShellRoot {
                                     elide: Text.ElideRight
                                 }
                                 Text {
-                                    width: modelData.level !== undefined ? 130 : 246
+                                    width: modelData.level !== undefined ? 150 : 246
                                     text: modelData.detail || modelData.text
                                     color: root.colors.text
                                     font.family: root.font
@@ -193,7 +193,7 @@ ShellRoot {
                                 }
                                 Rectangle {
                                     visible: modelData.level !== undefined
-                                    width: 106
+                                    width: 86
                                     height: 6
                                     radius: 3
                                     anchors.verticalCenter: parent.verticalCenter

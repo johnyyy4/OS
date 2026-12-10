@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# felineos-panel: the felineOS panel, which slides out from the top right
+# (the power button in the bar). It holds this PC's info, felineOS updates,
+# the power mode (Saver ... Performance+), quick access and the power buttons.
+#
+# It runs all the time (hidden) so it opens at once; colors follow the theme.
+# A ~/.config/felineos/panel/shell.qml of your own replaces the whole panel.
+#
+# Usage:
+#   felineos-panel            open or close it (starts it first if needed)
+#   felineos-panel start      start it hidden (at login; restarts a running one)
+#   felineos-panel --stop     stop it
+#   felineos-panel info       one line of JSON about this PC (used by the panel)
+#   felineos-panel updates    one line of JSON about updates (used by the panel)
+set -uo pipefail
+
+PATTERN='^qs -p [^ ]*/felineos/panel/shell\.qml$'
+
+shell_path() {
+    local shell=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/panel/shell.qml
+    [[ -f $shell ]] || shell=/usr/share/felineos/panel/shell.qml
+    echo "$shell"
+}
+
+start() {
+    pkill -f "$PATTERN" 2>/dev/null || true
+    FELINEOS_PANEL_COLORS=$(felineos-theme path island/colors.json)
+    export FELINEOS_PANEL_COLORS
+    exec qs -p "$(shell_path)"
+}
+
+toggle() {
+    local shell i
+    shell=$(shell_path)
+    if ! pgrep -f "$PATTERN" >/dev/null; then
+        setsid -f "$0" start >/dev/null 2>&1
+        # Wait until it answers (about half a second), then open it.
+        for i in $(seq 30); do
+            qs -p "$shell" ipc call panel open >/dev/null 2>&1 && return
+            sleep 0.1
+        done
+        # Still nothing: fall back to the plain power menu.
+        exec felineos-power
+    fi
+    qs -p "$shell" ipc call panel toggle >/dev/null 2>&1 || exec felineos-power
+}
+
+uptime_text() {
+    local s d h m
+    read -r s _ </proc/uptime
+    s=${s%.*}; d=$((s / 86400)); h=$((s % 86400 / 3600)); m=$((s % 3600 / 60))
+    if (( d > 0 )); then echo "${d}d ${h}h"
+    elif (( h > 0 )); then echo "${h}h ${m}m"
+    else echo "${m}m"; fi
+}
+
+info() {
+    local os gpu
+    os=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-${NAME:-Linux}}")
+    # First graphics card, without the vendor's long legal name.
+    gpu=$(lspci -mm 2>/dev/null | awk -F'"' '$2 ~ /VGA|3D|Display/ {print $6; exit}' \
+          | sed -E 's/.*\[(.*)\].*/\1/')
+    jq -cn \
+        --arg user "$(id -un)" \
+        --arg host "$(cat /etc/hostname 2>/dev/null || uname -n)" \
+        --arg os "$os" \
+        --arg kernel "$(uname -r)" \
+        --arg uptime "$(uptime_text)" \
+        --arg cpu "$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo | sed -E 's/\((R|TM)\)//g; s/ CPU//; s/ +@.*//; s/  +/ /g')" \
+        --arg gpu "$gpu" \
+        --argjson live "$([[ -d /run/archiso ]] && echo true || echo false)" \
+        '{user: $user, host: $host, os: $os, kernel: $kernel, uptime: $uptime, cpu: $cpu, gpu: $gpu, live: $live}'
+}
+
+# felineOS's own packages (installed version, and the new one if there is one),
+# plus how many updates there are in total.
+updates() {
+    local list rc pkgs
+    pkgs=$(pacman -Q 2>/dev/null | awk '$1 ~ /^felineos-/')
+    if [[ -d /run/archiso ]]; then
+        state=live
+    else
+        list=$(checkupdates 2>/dev/null); rc=$?
+        case $rc in
+            0) state=pending ;;
+            2) state=uptodate ;;
+            *) state=offline ;;
+        esac
+    fi
+    jq -cn --arg state "$state" --arg list "${list:-}" --arg pkgs "$pkgs" '
+        ($list | split("\n") | map(select(. != "") | split(" ") | {key: .[0], value: .[3]}) | from_entries) as $new
+        | {state: (if $state == "pending" and ($new | length) == 0 then "uptodate" else $state end),
+           count: ($new | length),
+           packages: ($pkgs | split("\n") | map(select(. != "") | split(" ")
+                      | {name: .[0], version: .[1], update: ($new[.[0]] // "")}))}'
+}
+
+case ${1:-toggle} in
+    toggle)  toggle ;;
+    start)   start ;;
+    --stop)  pkill -f "$PATTERN" 2>/dev/null; exit 0 ;;
+    info)    info ;;
+    updates) updates ;;
+    -h|--help|help) sed -n '2,/^set -uo/{/^set -uo/d;s/^# \{0,1\}//;p}' "$0" ;;
+    *)       echo "felineos-panel: unknown command '$1' (see: felineos-panel --help)" >&2; exit 1 ;;
+esac

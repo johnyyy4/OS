@@ -68,10 +68,16 @@ There is no desktop right-click menu (Hyprland has no desktop to click). Setting
 | Colors | felineOS color theme (Tabby, Tuxedo, Forest), from the wallpaper, or around a picked color |
 | Appearance | nwg-look (GTK theme, icons, cursor, fonts) |
 | Network connections | nm-connection-editor (VPN, static IP, enterprise Wi-Fi) |
-| Power mode | power saver / balanced / performance |
+| Power mode | saver / balanced / performance / performance+ (see the felineOS panel below) |
 | Power | lock / log out / suspend / reboot / shut down |
 
 **Updates** (installed systems; the live USB doesn't update itself, the installer gets the newest packages): the pacman icon in the bar shows how many updates are waiting (checked hourly, right-click to check now). Click it to update everything (Arch and felineOS packages) in a terminal: type your password when asked. From a terminal: `sudo pacman -Syu`. Afterwards it checks that every program can still start (`felineos-check-libs`) and tells you if Arch is halfway through an update (then update again a few hours later).
+
+**felineOS panel:** click the power button at the right end of the bar (right-click: the plain power menu). It slides out with this PC's info (system, kernel, CPU, GPU, uptime), **felineOS updates** (your felineOS packages, which have a new version, how many updates are waiting, and an Update button), the **power mode** in one click, quick access (apps, settings, wallpaper, colors, displays, Wi-Fi) and lock / suspend / log out / reboot / shut down (the last three ask for a second click). Escape or a click elsewhere closes it. Power modes:
+- **Saver**: longer battery. **Balanced**: everyday use. **Performance**: full speed for games.
+- **Performance+**: full speed plus a light desktop with no blur, shadows, animations or rounded corners, for more FPS on weaker PCs. It stays on (also after a reboot) until you pick another mode.
+
+From a terminal: `felineos-powermode set performance-plus` (or `power-saver`, `balanced`, `performance`).
 
 **Dynamic island:** the pill in the middle of the top bar shows the time, CPU usage and temperature, GPU usage and temperature, RAM in use and the CPU fan speed (temperatures and fan only if your PC has those sensors; Intel's built-in GPU has no temperature of its own). Its colors follow your theme, including colors from the wallpaper or a picked color. Point at it to open it: the date, and each item with details and a meter. It hides during fullscreen games. To choose what it shows, or add your own items (any command, e.g. battery or free disk space), copy `/usr/share/felineos/island/island.conf` to `~/.config/felineos/island/island.conf` and edit it: the file explains how, and changes show within 2 seconds.
 

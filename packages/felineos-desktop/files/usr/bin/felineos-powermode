@@ -1,34 +1,115 @@
 #!/usr/bin/env bash
-# felineos-powermode: pick a power mode (power-profiles-daemon) from a menu.
-# Opened from Settings > Power mode. Saver = longer battery, Performance = games.
+# felineos-powermode: the power mode (power-profiles-daemon), plus Performance+.
+#
+#   Saver         power-saver profile: longer battery
+#   Balanced      balanced profile
+#   Performance   performance profile: games
+#   Performance+  performance profile AND a light desktop: no blur, shadows,
+#                 animations or see-through windows (more FPS on weaker PCs)
+#
+# Performance+ is remembered in ~/.local/state/felineos/performance-plus, which
+# felineOS's hyprland.lua reads, so it stays on after a reload or a reboot.
+# The profile itself is remembered by power-profiles-daemon.
+#
+# Usage:
+#   felineos-powermode            pick from a menu (Settings > Power mode)
+#   felineos-powermode set MODE   power-saver | balanced | performance | performance-plus
+#   felineos-powermode status     one line of JSON: current mode + available modes
 set -uo pipefail
+
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/felineos/performance-plus
 
 notify() { notify-send -a "Power mode" "$@" 2>/dev/null || true; }
 
-if ! current=$(powerprofilesctl get 2>/dev/null); then
-    notify -u critical "Power modes aren't available" "power-profiles-daemon isn't running: sudo systemctl enable --now power-profiles-daemon"
-    exit 1
-fi
+label() {
+    case $1 in
+        power-saver)      echo "󰌪  Saver (longer battery)" ;;
+        balanced)         echo "󰗑  Balanced" ;;
+        performance)      echo "󰓅  Performance (games)" ;;
+        performance-plus) echo "󰊴  Performance+ (games, light desktop)" ;;
+    esac
+}
 
-# "profile|label"; Performance only shows up on hardware that supports it.
-items=()
-available=$(powerprofilesctl list 2>/dev/null)
-grep -q 'power-saver:' <<<"$available" && items+=("power-saver|󰌪  Power saver (longer battery)")
-grep -q 'balanced:'    <<<"$available" && items+=("balanced|󰗑  Balanced")
-grep -q 'performance:' <<<"$available" && items+=("performance|󰓅  Performance (games)")
+# Modes this PC has, in order. Performance+ needs no special hardware: without
+# a performance profile it keeps the current profile and only lightens the desktop.
+available() {
+    local list
+    list=$(powerprofilesctl list 2>/dev/null) || return 1
+    grep -q 'power-saver:' <<<"$list" && echo power-saver
+    grep -q 'balanced:'    <<<"$list" && echo balanced
+    grep -q 'performance:' <<<"$list" && echo performance
+    echo performance-plus
+}
 
-labels=()
-for item in "${items[@]}"; do
-    label=${item#*|}
-    [[ ${item%%|*} == "$current" ]] && label+="  (current)"
-    labels+=("$label")
-done
+current() {
+    if [[ -f $STATE ]]; then echo performance-plus; return; fi
+    powerprofilesctl get 2>/dev/null
+}
 
-idx=$(printf '%s\n' "${labels[@]}" | felineos-menu --dmenu --minimal-lines --index --prompt "Power mode  ") || exit 0
-[[ $idx =~ ^[0-9]+$ ]] && (( idx < ${#items[@]} )) || exit 0
-profile=${items[idx]%%|*}
-if powerprofilesctl set "$profile"; then
-    notify "Power mode: ${items[idx]#*|}"
-else
-    notify -u critical "Couldn't switch to $profile"
-fi
+# Turn the light desktop on/off; hyprland.lua applies it on reload.
+light_desktop() {
+    if [[ $1 == on ]]; then
+        [[ -f $STATE ]] && return
+        mkdir -p "${STATE%/*}" && : >"$STATE"
+    else
+        [[ -f $STATE ]] || return
+        rm -f "$STATE"
+    fi
+    hyprctl reload >/dev/null 2>&1 || true
+}
+
+set_mode() {
+    local mode=$1 profile=$1 modes
+    # (a list in a variable: `available | grep -q` would fail under pipefail
+    # when grep stops reading early)
+    modes=$(available)
+    if ! grep -qx -- "$mode" <<<"$modes"; then
+        notify -u critical "This PC has no $mode mode"
+        return 1
+    fi
+    if [[ $mode == performance-plus ]]; then
+        profile=performance
+        grep -qx performance <<<"$modes" || profile=""
+    fi
+    if [[ -n $profile ]] && ! powerprofilesctl set "$profile"; then
+        notify -u critical "Couldn't switch to $mode"
+        return 1
+    fi
+    if [[ $mode == performance-plus ]]; then light_desktop on; else light_desktop off; fi
+}
+
+status() {
+    local modes
+    if ! modes=$(available); then
+        jq -cn '{available: false, current: "", modes: []}'
+        return
+    fi
+    jq -cn --arg cur "$(current)" --arg modes "$modes" \
+        '{available: true, current: $cur, modes: ($modes | split("\n") | map(select(. != "")))}'
+}
+
+menu() {
+    local cur modes=() labels=() idx m l
+    if ! cur=$(current) || [[ -z $cur ]]; then
+        notify -u critical "Power modes aren't available" "power-profiles-daemon isn't running: sudo systemctl enable --now power-profiles-daemon"
+        exit 1
+    fi
+    mapfile -t modes < <(available)
+    for m in "${modes[@]}"; do
+        l=$(label "$m")
+        [[ $m == "$cur" ]] && l+="  (current)"
+        labels+=("$l")
+    done
+    idx=$(printf '%s\n' "${labels[@]}" | felineos-menu --dmenu --minimal-lines --index --prompt "Power mode  ") || exit 0
+    [[ $idx =~ ^[0-9]+$ ]] && (( idx < ${#modes[@]} )) || exit 0
+    set_mode "${modes[idx]}" && notify "Power mode: $(label "${modes[idx]}" | sed 's/^[^ ]*  //')"
+}
+
+case ${1:-menu} in
+    menu)   menu ;;
+    set)    [[ -n ${2:-} ]] || { echo "usage: felineos-powermode set MODE" >&2; exit 1; }
+            set_mode "$2" ;;
+    status) status ;;
+    -h|--help|help) sed -n '2,/^set -uo/{/^set -uo/d;s/^# \{0,1\}//;p}' "$0" ;;
+    *)      echo "felineos-powermode: unknown command '$1' (see: felineos-powermode --help)" >&2; exit 1 ;;
+esac

@@ -68,7 +68,8 @@
     },
     "custom/power": {
         "format": "󰐥",
-        "tooltip-format": "Power (Super+Shift+E)",
-        "on-click": "felineos-power"
+        "tooltip-format": "felineOS panel: power mode, updates, power off\nRight-click: power menu (Super+Shift+E)",
+        "on-click": "felineos-panel",
+        "on-click-right": "felineos-power"
     }
 }
