@@ -16,7 +16,7 @@ Usage: felineos-island-stats [--once] [COLORS_JSON]
 import glob
 import json
 import os
-import shlex
+import re
 import subprocess
 import sys
 import time
@@ -33,6 +33,8 @@ ICON = {
     "temp": "\U000F050F",
     "ram": "\U000F035B",
     "fan": "\U000F0210",
+    "gpu": "\U000F08AE",
+    "gputemp": "\U000F0510",
 }
 BUILTIN = set(ICON)
 
@@ -69,7 +71,7 @@ class Config:
         if path == self.path and stamp == self.stamp:
             return False
         self.path, self.stamp = path, stamp
-        self.items = self.parse(path) if stamp else [("builtin", n) for n in ("clock", "cpu", "temp", "ram", "fan")]
+        self.items = self.parse(path) if stamp else [("builtin", n) for n in ("clock", "cpu", "temp", "gpu", "gputemp", "ram", "fan")]
         return True
 
     @staticmethod
@@ -213,6 +215,153 @@ class Sensors:
                 "detail": f"{int(v)} rpm" + (f" ({self.fan_label})" if self.fan_label else "")}
 
 
+class Gpu:
+    """The main GPU (a discrete one if there is one): usage and temperature.
+
+    AMD: gpu_busy_percent and the amdgpu hwmon ("edge"). NVIDIA (proprietary
+    driver): nvidia-smi. Intel (i915/xe) has no usage file: it's summed from the
+    GPU time the user's own programs used (/proc/*/fdinfo of /dev/dri files,
+    like nvtop does); its temperature is the CPU's (same chip), so no gputemp.
+    """
+    VENDOR = {"amdgpu": "AMD", "radeon": "AMD", "nvidia": "NVIDIA", "nouveau": "NVIDIA",
+              "i915": "Intel", "xe": "Intel"}
+
+    def __init__(self):
+        self.card = self.driver = self.pdev = None
+        self.temp_path = None
+        self.usage = self.temp = None
+        self.prev = None  # fdinfo: (time, {(client, engine): value})
+        self.pick()
+
+    def pick(self):
+        best = None
+        for card in glob.glob("/sys/class/drm/card[0-9]*"):
+            if "-" in os.path.basename(card):
+                continue  # connectors (card1-HDMI-A-1)
+            try:
+                driver = os.path.basename(os.readlink(f"{card}/device/driver"))
+            except OSError:
+                continue
+            if driver not in self.VENDOR:
+                continue
+            vram = int(read(f"{card}/device/mem_info_vram_total") or 0)
+            if driver == "nvidia":
+                rank = 3
+            elif driver == "amdgpu":
+                rank = 3 if vram > 2 * 1024 ** 3 else 2   # discrete card vs APU
+            else:
+                rank = 1
+            if best is None or (rank, vram) > best[0]:
+                best = ((rank, vram), card, driver)
+        if not best:
+            return
+        _, self.card, self.driver = best
+        self.pdev = os.path.basename(os.path.realpath(f"{self.card}/device"))
+        if self.driver == "amdgpu":
+            for inp in sorted(glob.glob(f"{self.card}/device/hwmon/hwmon*/temp*_input")):
+                label = read(inp.replace("_input", "_label"))
+                if label == "edge" or (label == "junction" and not self.temp_path):
+                    self.temp_path = inp
+
+    def update(self):
+        self.usage = self.temp = None
+        if not self.driver:
+            return
+        if self.driver == "amdgpu":
+            busy = read(f"{self.card}/device/gpu_busy_percent")
+            if busy and busy.isdigit():
+                self.usage = int(busy) / 100
+        elif self.driver == "nvidia":
+            self.nvidia()
+        else:
+            self.usage = self.fdinfo_usage()
+        if self.temp_path:
+            v = read(self.temp_path)
+            if v and v.isdigit():
+                self.temp = int(v) / 1000
+
+    def nvidia(self):
+        try:
+            out = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu",
+                                  "--format=csv,noheader,nounits", "-i", self.pdev],
+                                 capture_output=True, text=True, timeout=3).stdout
+            use, temp = [x.strip() for x in out.splitlines()[0].split(",")]
+            self.usage, self.temp = int(use) / 100, float(temp)
+        except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+            pass
+
+    def fdinfo_usage(self):
+        now = time.monotonic()
+        values = {}   # (client id, engine) -> ns busy, or (cycles, total cycles) on xe
+        capacity = {}
+        me = os.getuid()
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                if os.stat(f"/proc/{pid}").st_uid != me:
+                    continue  # other users' fdinfo can't be read anyway
+                fds = os.listdir(f"/proc/{pid}/fd")
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    if not os.readlink(f"/proc/{pid}/fd/{fd}").startswith("/dev/dri/"):
+                        continue
+                    with open(f"/proc/{pid}/fdinfo/{fd}") as f:
+                        info = f.read()
+                except OSError:
+                    continue
+                if f"drm-pdev:\t{self.pdev}" not in info and f"drm-pdev: {self.pdev}" not in info:
+                    continue
+                client = re.search(r"drm-client-id:\s*(\d+)", info)
+                if not client:
+                    continue
+                cid = client.group(1)
+                for eng, ns in re.findall(r"drm-engine-([a-z0-9-]+):\s*(\d+) ns", info):
+                    values[(cid, eng)] = int(ns)
+                for eng, cap in re.findall(r"drm-engine-capacity-([a-z0-9-]+):\s*(\d+)", info):
+                    capacity[eng] = max(1, int(cap))
+                for eng, cyc in re.findall(r"drm-cycles-([a-z0-9-]+):\s*(\d+)", info):
+                    total = re.search(rf"drm-total-cycles-{re.escape(eng)}:\s*(\d+)", info)
+                    if total:
+                        values[(cid, eng)] = (int(cyc), int(total.group(1)))
+        prev, self.prev = self.prev, (now, values)
+        if prev is None:
+            return None
+        elapsed = (now - prev[0]) * 1e9
+        busy = {}
+        for key, v in values.items():
+            old = prev[1].get(key)
+            if old is None:
+                continue
+            eng = key[1]
+            if isinstance(v, tuple):       # xe: busy cycles / elapsed GPU cycles
+                d_total = v[1] - old[1]
+                share = (v[0] - old[0]) / d_total if d_total > 0 else 0
+            else:                          # i915 and others: busy nanoseconds
+                share = (v - old) / elapsed / capacity.get(eng, 1) if elapsed > 0 else 0
+            busy[eng] = busy.get(eng, 0) + max(0.0, share)
+        # The busiest engine (3D, video, copy...) is what "GPU usage" means here.
+        return min(1.0, max(busy.values(), default=0.0))
+
+    def name(self):
+        return self.VENDOR.get(self.driver, "GPU")
+
+    def usage_item(self):
+        if self.usage is None:
+            return None
+        pct = round(self.usage * 100)
+        return {"text": f"{pct}%", "label": "GPU",
+                "detail": f"{pct}% ({self.name()})", "level": self.usage}
+
+    def temp_item(self):
+        if self.temp is None:
+            return None
+        return {"text": f"{round(self.temp)}°", "label": "GPU temp",
+                "detail": f"{self.temp:.1f} °C", "level": max(0.0, min(1.0, self.temp / 100))}
+
+
 def clock_item():
     now = time.localtime()
     return {"text": time.strftime("%H:%M", now), "label": "Time",
@@ -258,13 +407,17 @@ def main():
         print(json.dumps({"colors": colors(args[0])}), flush=True)
 
     conf, cpu, cmds = Config(), Cpu(), Commands()
-    sensors = Sensors()
+    sensors, gpu = Sensors(), Gpu()
     builtin = {"clock": clock_item, "cpu": cpu.item, "ram": ram_item,
-               "temp": sensors.temp_item, "fan": sensors.fan_item}
+               "temp": sensors.temp_item, "fan": sensors.fan_item,
+               "gpu": gpu.usage_item, "gputemp": gpu.temp_item}
     cpu.sample()
+    gpu.update()
     time.sleep(0.5 if once else 0.2)  # a first CPU reading needs two samples
     while True:
         conf.reload_if_changed()
+        if any(e == ("builtin", "gpu") or e == ("builtin", "gputemp") for e in conf.items):
+            gpu.update()
         now = time.monotonic()
         items = []
         for i, entry in enumerate(conf.items):
