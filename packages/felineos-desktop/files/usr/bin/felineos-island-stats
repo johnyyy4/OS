@@ -152,30 +152,34 @@ class Sensors:
     CPU_TEMP = {  # hwmon name -> preferred labels (first found wins)
         "k10temp": ["Tctl", "Tdie"],
         "zenpower": ["Tdie", "Tctl"],
-        "coretemp": ["Package id 0"],
+        # Intel: one "Package id N" per socket; chips before Sandy Bridge
+        # (e.g. Xeon X5600) only have "Core N". Prefix match, hottest wins.
+        "coretemp": ["Package id ", "Core "],
         "cpu_thermal": [None],         # ARM boards
     }
     GPU = {"amdgpu", "nouveau", "nvidia", "radeon", "i915", "xe"}
 
     def __init__(self):
-        self.temp_path = self.find_temp()
+        self.temp_paths = self.find_temp()
         self.fan_path, self.fan_label = self.find_fan()
 
     def find_temp(self):
-        found = {}
+        found = {}  # (hwmon name, wanted label) -> [temp inputs]
         for d, name in hwmons():
             if name not in self.CPU_TEMP:
                 continue
             for inp in sorted(glob.glob(f"{d}/temp*_input")):
-                label = read(inp.replace("_input", "_label"))
+                label = read(inp.replace("_input", "_label")) or ""
                 for want in self.CPU_TEMP[name]:
-                    if want is None or label == want:
-                        found.setdefault((name, want), inp)
+                    if want is None or label == want or (
+                            want.endswith(" ") and label.startswith(want)):
+                        found.setdefault((name, want), []).append(inp)
+                        break
         for name, wants in self.CPU_TEMP.items():
             for want in wants:
                 if (name, want) in found:
                     return found[(name, want)]
-        return None
+        return []
 
     def find_fan(self):
         fans = []
@@ -196,12 +200,11 @@ class Sensors:
         return fans[0][1], fans[0][2]
 
     def temp_item(self):
-        if not self.temp_path:
+        vals = [read(p) for p in self.temp_paths]
+        vals = [int(v) for v in vals if v and v.lstrip("-").isdigit()]
+        if not vals:
             return None
-        v = read(self.temp_path)
-        if v is None or not v.lstrip("-").isdigit():
-            return None
-        c = int(v) / 1000
+        c = max(vals) / 1000
         return {"text": f"{round(c)}°", "label": "CPU temp",
                 "detail": f"{c:.1f} °C", "level": max(0.0, min(1.0, c / 100))}
 

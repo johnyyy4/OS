@@ -14,7 +14,9 @@
 ------------------
 
 -- "preferred" = the monitor's native resolution (1080p, 1440p, 4K...), detected
--- automatically. Note it may pick 60 Hz on some high-refresh monitors; see TODO in README.
+-- automatically. Many high-refresh monitors call 60 Hz their preferred mode,
+-- so felineOS then switches each monitor to its highest refresh rate at that
+-- same resolution (see bestRefresh below).
 hl.monitor({
     output   = "",
     mode     = "preferred",
@@ -30,11 +32,44 @@ local function fileExists(path)
 end
 
 -- Monitor setup saved by the Displays tool (nwg-displays) wins over the default above.
+local userMonitors = fileExists(configHome .. "/hypr/monitors.lua")
 for _, name in ipairs({ "monitors.lua", "workspaces.lua" }) do
     if fileExists(configHome .. "/hypr/" .. name) then
         dofile(configHome .. "/hypr/" .. name)
     end
 end
+
+-- Highest refresh rate at the monitor's native resolution (e.g. 1080p 60 Hz ->
+-- 1080p 100 Hz). Skipped when the user saved their own setup in Displays.
+local function bestRefresh()
+    if userMonitors then return end
+    for _, m in ipairs(hl.get_monitors() or {}) do
+        local modes = type(m.available_modes) == "table" and m.available_modes or {}
+        local pref
+        for _, md in ipairs(modes) do
+            if md.preferred then pref = md end
+        end
+        if pref then
+            local best = pref
+            for _, md in ipairs(modes) do
+                if md.width == pref.width and md.height == pref.height
+                        and md.refresh_rate > best.refresh_rate + 0.5 then
+                    best = md
+                end
+            end
+            if best ~= pref then
+                hl.monitor({
+                    output   = m.name,
+                    mode     = string.format("%dx%d@%.3f", best.width, best.height, best.refresh_rate),
+                    position = "auto",
+                    scale    = "auto",
+                })
+            end
+        end
+    end
+end
+bestRefresh()                        -- monitors already there (config reload)
+hl.on("monitor.added", bestRefresh)  -- at startup and on hotplug
 
 
 ---------------

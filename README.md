@@ -99,8 +99,7 @@ Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default t
 | Super + Shift + E | Power menu (lock, log out, suspend, reboot, shut down) |
 
 ## Display
-Resolution is automatic: Hyprland uses each monitor's native resolution (1080p, 1440p, 4K...).
-**TODO:** some high-refresh monitors report 60 Hz as their preferred mode; we still need an automatic "highest refresh rate at native resolution" step.
+Resolution and refresh rate are automatic: each monitor gets its native resolution (1080p, 1440p, 4K...) at the highest refresh rate it offers there (e.g. 1080p 100 Hz even when the monitor calls 60 Hz its preferred mode). felineOS never lowers the resolution to get more Hz.
 To change resolution, refresh rate, scale or layout by hand: Settings → Displays (nwg-displays). It saves to `~/.config/hypr/monitors.lua`, which the felineOS defaults load automatically.
 
 ## Themes
