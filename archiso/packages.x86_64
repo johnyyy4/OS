@@ -45,6 +45,9 @@ nvme-cli
 open-iscsi
 openssh
 parted
+# Progress bar while the live USB copies itself into RAM (copytoram), instead
+# of a silent wait; mkinitcpio-archiso falls back to cp without it.
+pv
 reflector
 rsync
 smartmontools
