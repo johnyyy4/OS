@@ -1,0 +1,15 @@
+# felineOS: name the system felineOS (/usr/lib/os-release, read by fastfetch,
+# the felineOS panel and others). Arch's filesystem package owns that file and
+# puts "Arch Linux" back on each of its updates, so this runs after those too.
+# ID_LIKE=arch keeps tools that look for Arch working.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/os-release
+Target = usr/share/felineos/os-release
+
+[Action]
+Description = Naming the system felineOS...
+When = PostTransaction
+Exec = /usr/bin/install -m644 /usr/share/felineos/os-release /usr/lib/os-release
