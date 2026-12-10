@@ -1,0 +1,7 @@
+[Desktop Entry]
+# felineOS: hidden from the app launcher (still installed, just not listed).
+# blueman shows it only in XFCE/MATE; Bluetooth settings are in blueman-manager.
+Type=Application
+Name=blueman-adapters
+NoDisplay=true
+Hidden=true
