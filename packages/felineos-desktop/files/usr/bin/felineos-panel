@@ -30,12 +30,12 @@ start() {
 }
 
 toggle() {
-    local shell i
+    local shell
     shell=$(shell_path)
     if ! pgrep -f "$PATTERN" >/dev/null; then
         setsid -f "$0" start >/dev/null 2>&1
         # Wait until it answers (about half a second), then open it.
-        for i in $(seq 30); do
+        for _ in $(seq 30); do
             qs -p "$shell" ipc call panel open >/dev/null 2>&1 && return
             sleep 0.1
         done

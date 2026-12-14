@@ -55,6 +55,7 @@ fi
 COMMIT=$(git rev-parse HEAD)
 
 # --- signing key ---------------------------------------------------------------
+# shellcheck disable=SC2154  # _trusted comes from the PKGBUILD
 mapfile -t TRUSTED < <(cd packages/felineos-keyring && source ./PKGBUILD && printf '%s\n' "${_trusted[@]}")
 [[ ${#TRUSTED[@]} -gt 0 ]] || die "no trusted fingerprints in packages/felineos-keyring/PKGBUILD"
 if [[ -z $KEY ]]; then

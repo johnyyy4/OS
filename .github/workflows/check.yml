@@ -1,0 +1,68 @@
+# felineOS checks: run on every push and pull request.
+#   - shellcheck on every shell script (warnings and errors)
+#   - bash -n (syntax) on every shell script
+#   - luac -p on the Hyprland config
+#   - builds every package in packages/ like build.sh does, then checks the
+#     theme files the felineos-desktop build renders (Lua and JSON)
+# Nothing is published from here: publishing stays scripts/publish-repo.sh,
+# signed on a team member's PC.
+name: Checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed base-devel git shellcheck lua jq
+
+      - uses: actions/checkout@v4
+
+      - name: Find shell scripts
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git ls-files | while read -r f; do
+            head -n1 "$f" 2>/dev/null | grep -qE '^#!.*\b(bash|sh)\b' && echo "$f"
+          done > /tmp/scripts
+          echo "Shell scripts:"; cat /tmp/scripts
+
+      - name: bash -n
+        run: xargs -a /tmp/scripts -n1 bash -n
+
+      - name: shellcheck
+        run: xargs -a /tmp/scripts shellcheck -S warning
+
+      - name: Lua syntax
+        run: |
+          luac -p packages/felineos-desktop/files/usr/share/felineos/config/hypr/hyprland.lua \
+                  packages/felineos-desktop/files/etc/skel/.config/hypr/hyprland.lua
+
+      - name: Build packages
+        run: |
+          useradd -m builder
+          chown -R builder "$GITHUB_WORKSPACE"
+          mkdir -p /tmp/pkgs && chown builder /tmp/pkgs
+          for dir in packages/*/; do
+            echo "::group::$dir"
+            (cd "$dir" && sudo -u builder env PKGDEST=/tmp/pkgs makepkg --nodeps --force --clean --noconfirm)
+            echo "::endgroup::"
+          done
+          ls -l /tmp/pkgs
+
+      - name: Check the rendered default theme
+        run: |
+          mkdir /tmp/desktop
+          bsdtar -xf /tmp/pkgs/felineos-desktop-*.pkg.tar.zst -C /tmp/desktop
+          cfg=/tmp/desktop/usr/share/felineos/config
+          luac -p "$cfg/hypr/colors.lua"
+          jq -e . "$cfg/island/colors.json" >/dev/null
+          if grep -rl '{{' "$cfg"; then echo "unfilled {{placeholders}} above"; exit 1; fi
+          echo "Theme files OK"

@@ -319,8 +319,8 @@ console_keymap() {
     # Ours first: the table has none for these, or only one that toggles to US.
     if [[ $v == - ]]; then
         case $l in
-            gb) cands=uk ;; cz) cands=cz-qwertz ;; se) cands=sv-latin1 ;; no) cands=no-latin1 ;;
-            at) cands=de-latin1 ;; ch) cands=de_CH-latin1 ;; ba) cands=croat ;; md) cands=ro ;; mt) cands=uk ;;
+            gb) cands=uk ;; cz) cands="cz-qwertz" ;; se) cands="sv-latin1" ;; no) cands="no-latin1" ;;
+            at) cands="de-latin1" ;; ch) cands="de_CH-latin1" ;; ba) cands=croat ;; md) cands=ro ;; mt) cands=uk ;;
         esac
     fi
     cands+=$'\n'$(_kbd_table "$v")
