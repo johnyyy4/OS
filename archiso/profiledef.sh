@@ -30,5 +30,6 @@ file_permissions=(
   ["/usr/local/bin/livecd-sound"]="0:0:755"
   ["/usr/local/bin/felineos-live-timezone"]="0:0:755"
   ["/usr/local/bin/felineos-install"]="0:0:755"
+  ["/usr/local/bin/felineos-install-gui"]="0:0:755"
   ["/usr/local/bin/steam"]="0:0:755"
 )

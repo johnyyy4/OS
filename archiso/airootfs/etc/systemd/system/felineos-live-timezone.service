@@ -2,7 +2,7 @@
 Description=Detect timezone for the felineOS live session
 # Runs next to the desktop, not before it, so a laptop that still has to join
 # Wi-Fi doesn't wait at a black screen. Keeps trying for a few minutes (until
-# the user connects), then tells Waybar to reload so the clock picks it up.
+# the user connects). The island's clock follows the change on its own.
 After=NetworkManager.service systemd-resolved.service
 
 [Service]

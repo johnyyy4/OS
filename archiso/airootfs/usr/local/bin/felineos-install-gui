@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# felineos-install-gui: the graphical felineOS installer (live USB).
+# The window (Quickshell, /usr/local/share/felineos-installer/shell.qml) asks the
+# questions; felineos-install does the work. The text installer stays as a
+# backup: "Install felineOS (text)" in the app menu, or `sudo felineos-install`.
+set -euo pipefail
+QML=/usr/local/share/felineos-installer/shell.qml
+
+# No desktop (a text console): the text installer, right here.
+if [[ -z ${WAYLAND_DISPLAY:-} ]]; then
+    exec sudo /usr/local/bin/felineos-install
+fi
+# Without Quickshell: the text installer in a terminal window.
+if ! command -v qs >/dev/null; then
+    exec kitty --title "Install felineOS" sudo /usr/local/bin/felineos-install
+fi
+
+# Already open: bring it to the front instead of starting a second one.
+if pgrep -f "^qs -p $QML\$" >/dev/null; then
+    hyprctl dispatch 'hl.dsp.focus({ window = "title:^felineOS installer$" })' >/dev/null 2>&1 || true
+    exit 0
+fi
+
+# A centered floating window, 1100x720, or smaller on a small screen (1366x768
+# laptops with the bar, 1280x720), so the buttons at the bottom stay on screen.
+w=1100 h=720 mw="" mh=""
+read -r mw mh <<<"$(hyprctl monitors -j 2>/dev/null | jq -r '[.[] | select(.focused)][0]
+    | (if (.transform % 2) == 1 then [.height, .width] else [.width, .height] end) as $s
+    | "\(($s[0] / .scale) | floor) \(($s[1] / .scale) | floor)"' 2>/dev/null || true)"
+if [[ ${mw:-} =~ ^[0-9]+$ && ${mh:-} =~ ^[0-9]+$ ]]; then
+    w=$(( mw - 40 < w ? mw - 40 : w ))
+    h=$(( mh - 90 < h ? mh - 90 : h ))   # room for the bar and the gaps
+fi
+hyprctl eval "hl.window_rule({ name = \"felineos-installer\", match = { title = \"^felineOS installer\$\" }, float = true, center = true, size = { $w, $h } })" >/dev/null 2>&1 || true
+
+exec qs -p "$QML"

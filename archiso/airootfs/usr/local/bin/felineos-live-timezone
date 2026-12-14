@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # felineOS live ISO: guess the timezone from the public IP so the clock is right.
 # Keeps trying for 5 minutes (the user may still have to join Wi-Fi); if there's no
-# network by then it does nothing (stays on UTC). Runs next to the desktop, so when
-# it finds the zone it reloads Waybar (SIGUSR2), whose clock caches the timezone.
+# network by then it does nothing (stays on UTC). Runs next to the desktop: the
+# island's clock reads the new zone by itself (felineos-island-stats); Waybar is
+# reloaded (SIGUSR2) for a bar with its own clock, which caches the timezone.
 # The installed system sets the timezone in the installer instead.
 
 deadline=$((SECONDS + 300))

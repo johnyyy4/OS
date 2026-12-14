@@ -1,7 +1,7 @@
 
-[38;2;255;140;66m  /\_/\   felineOS live[0m
-[38;2;255;140;66m ( o.o )  [0mArch-based, gaming-focused, Hyprland
-[38;2;255;140;66m  > ^ <[0m
+[38;2;168;224;127m  /\_/\   felineOS live[0m
+[38;2;168;224;127m ( o.o )  [0mArch-based, gaming-focused, Hyprland
+[38;2;168;224;127m  > ^ <[0m
 
 This is an early development build. Hyprland starts automatically on tty1;
 if it fails you land here. Start it again with [35mstart-hyprland[0m.

@@ -22,6 +22,17 @@ To test dual boot, install Windows 11 in a UEFI VM first (no TPM needed if you b
 The live system logs in as user `feline` (password `feline`, shown on the lock screen; sudo needs no password) and starts Hyprland. It has a password because hyprlock hangs on accounts without one.
 In the background it guesses the timezone from your public IP (ipapi.co, fallback ip-api.com), retrying for 5 minutes so you have time to join Wi-Fi; offline it stays on UTC.
 
+### Testing the installer without a new ISO
+The graphical installer (`archiso/airootfs/usr/local/share/felineos-installer/shell.qml`) only asks questions; `felineos-install` does the work, and it can be driven without the window. Give the VM a second, empty disk, copy the new `felineos-install` into the running live system, and:
+
+```sh
+sudo felineos-install probe | jq .          # what the installer sees: disks, boot mode, guesses
+printf '%s\n' MODE=erase DISK=/dev/vdb KB=pl TZ=Europe/Warsaw HOSTNAME=test \
+    USERNAME=tester PASSWORD=test123 END | sudo felineos-install run
+```
+
+Other answers: `MODE=alongside`, `SIZE_GIB=40` (alongside only), `KB_VARIANT`, `KB2` (second layout), `FULLNAME`, `EXTRA_PKGS="obs-studio htop"`, `NO_GAMING=yes`. It prints `@@PROGRESS`, `@@ERROR` or `@@DONE` lines and logs to `/tmp/felineos-install.log`. Installed systems get `felineos-desktop` from the online repo, so publish desktop changes before testing them this way.
+
 ## Releasing an ISO
 ISOs are GitHub pre-releases named `iso-YYYY.MM.DD`, with a checksum and a GPG signature (see Download in the README).
 
@@ -61,7 +72,7 @@ It builds from a copy of the committed source, and keeps your PC out of the pack
 **Keys:** a new or lost key means changing `keyring/*.asc` and the fingerprint lists in `packages/felineos-keyring/PKGBUILD`, then bumping its `pkgrel` and publishing. A lost key goes into `_revoked`, not just deleted.
 
 ### Theme files
-- `felineos-theme` fills the palette into the templates in `/usr/share/felineos/theme-templates`. The default (Tabby) is generated into `/usr/share/felineos/config` when the package is built; your chosen theme goes to `~/.config/felineos/theme` and wins over it. `felineos-theme reset` goes back to Tabby.
+- `felineos-theme` fills the palette into the templates in `/usr/share/felineos/theme-templates`. The default (Forest) is generated into `/usr/share/felineos/config` when the package is built; your chosen theme goes to `~/.config/felineos/theme` and wins over it. `felineos-theme reset` goes back to Forest.
 
 ## Layout
 - `archiso/`: the archiso profile, based on the official `releng` profile

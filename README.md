@@ -7,8 +7,8 @@ An Arch-based Linux distro focused on cats, gaming, built to be lightweight and 
 ## Roadmap
 1. **Base ISO**: boots, felineOS branding, reproducible build 
 2. **Gaming base**: Steam, Proton, gamescope, MangoHud, GameMode, AMD/Intel drivers
-3. **Desktop**: Hyprland (Wayland) with a default felineOS rice and cat-themed color themes (Tabby, Tuxedo, Forest)
-4. **Installer**: `felineos-install` on the live ISO ("Install felineOS" in the app menu), whole disk or next to Windows
+3. **Desktop**: Hyprland (Wayland) with a default felineOS rice and cat-themed color themes (Forest (default), Tabby, Tuxedo)
+4. **Installer**: graphical felineOS installer on the live ISO ("Install felineOS" in the app menu), whole disk or next to Windows; text installer as a backup
 5. **Later**: Steam console mode, NVIDIA support, disk encryption
 
 ## Download
@@ -38,7 +38,16 @@ On Windows: `certutil -hashfile felineos-....iso SHA256` and compare with the `.
 **Not supported yet:** NVIDIA GPUs (no driver set up), disk encryption, Secure Boot. Needs a 64-bit PC (x86_64) with UEFI or BIOS.
 
 ## Installing
-Boot the live USB, connect to the internet (network icon in the bar), then open **Install felineOS** from the app menu (Super+Space). The installer asks how to install, then for a disk, keyboard layout, timezone, computer name and user:
+Boot the live USB, then open **Install felineOS** from the app menu (Super+Space). The installer first asks how much help you want:
+
+- **I'm new to Linux**: every step explains what it means.
+- **I know what I'm doing**: compact steps, plus the size of the felineOS partition (next to Windows), extra packages from the Arch repos, and the option to leave out the gaming set (Steam, Proton tools, GameMode, MangoHud).
+
+Then: internet (Wi-Fi if needed), keyboard layout (every layout and variant, guessed from your location, with a box to try it and an optional second layout switched with Alt+Shift), disk, account, and a summary where you can change the timezone. Nothing on the disk changes until you press Install (erasing a disk takes two clicks). The install page shows the progress, tips and, if you want, the details.
+
+**Install felineOS (text)** in the app menu is the same installer in a terminal, as a backup. Both log to `/tmp/felineos-install.log` (copied to `/var/log/felineos-install.log` on the installed system).
+
+Install types:
 
 - **Erase a whole disk**: felineOS gets the whole disk.
 - **Next to Windows (dual boot)**, UEFI + GPT only: felineOS goes into the disk's largest free space and shares the existing EFI partition (never formatted); Windows appears in the felineOS boot menu. First shrink Windows in Disk Management (at least 32 GB, leave it "Unallocated"), turn off Fast Startup, and suspend BitLocker if it's on.
@@ -64,8 +73,9 @@ There is no desktop right-click menu (Hyprland has no desktop to click). Setting
 | Bluetooth | Blueman |
 | Displays | nwg-displays |
 | Sound | pavucontrol |
+| Keyboard layout | layout and variant, optional second layout (Alt+Shift switches); `felineos-keyboard set pl` |
 | Wallpaper | felineOS wallpaper, `~/Pictures/Wallpapers`, `~/Pictures` or any file (`felineos-wallpaper`); offers to match the colors |
-| Colors | felineOS color theme (Tabby, Tuxedo, Forest), from the wallpaper, or around a picked color |
+| Colors | felineOS color theme (Forest, Tabby, Tuxedo), from the wallpaper, or around a picked color |
 | Appearance | nwg-look (GTK theme, icons, cursor, fonts) |
 | Network connections | nm-connection-editor (VPN, static IP, enterprise Wi-Fi) |
 | Power mode | saver / balanced / performance / performance+ (see the felineOS panel below) |
@@ -111,7 +121,7 @@ To change resolution, refresh rate, scale or layout by hand: Settings → Displa
 ## Themes
 **Settings → Colors** (or `felineos-theme set tuxedo`) switches the colors of Hyprland, Waybar, the dynamic island, fuzzel, mako, kitty, the lock screen and the GTK accent, live.
 - A theme is a palette: `/usr/share/felineos/themes/*.palette` (a few named hex colors). To make your own, copy one, change the colors, and run `felineos-theme set /path/to/mine.palette`.
-- Your chosen theme is saved in `~/.config/felineos/theme`; `felineos-theme reset` goes back to Tabby.
+- Your chosen theme is saved in `~/.config/felineos/theme`; `felineos-theme reset` goes back to Forest.
 - **Colors from the wallpaper or one color:** Settings → Colors → *From the wallpaper* (or `felineos-theme from-wallpaper`) makes a theme from your wallpaper with matugen, and it follows when you change the wallpaper. *Pick a color…* builds a theme around one color: color wheel, eyedropper, or a hex code (`felineos-theme from-color ff8c42`). `felineos-theme from-image FILE` works with any picture.
 - In kitty only the background, text, cursor and selection follow the theme; the 16 terminal colors stay the same so `ls`, git and vim stay readable.
 
