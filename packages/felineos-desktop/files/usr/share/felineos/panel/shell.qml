@@ -354,12 +354,20 @@ ShellRoot {
                         width: parent.width
                         spacing: 6
                         Button {
-                            width: parent.width - 46 - 6
+                            width: parent.width - 46 - 92 - 12
                             icon: "󰚰"
                             label: root.updates.state === "pending" ? "Update now" : "Update"
                             strong: root.updates.state === "pending"
                             enabled: root.updates.state !== "live"
                             onClicked: root.run(["felineos-update"])
+                        }
+                        // Put the system back the way it was before an update (felineos-rollback).
+                        Button {
+                            width: 92
+                            icon: "󰕌"
+                            label: "Undo"
+                            enabled: root.updates.state !== "live"
+                            onClicked: root.run(["felineos-rollback"])
                         }
                         Button {
                             width: 46

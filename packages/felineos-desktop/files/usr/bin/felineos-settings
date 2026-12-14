@@ -16,6 +16,7 @@ items=(
     "󰉼  Appearance (GTK theme, icons, cursor, fonts)|nwg-look"
     "󰛳  Network connections (advanced)|nm-connection-editor"
     "󰓅  Power mode (saver, balanced, performance, performance+)|felineos-powermode"
+    "󰕌  Restore the system (undo an update)|felineos-rollback"
     "󰐥  Power|felineos-power"
 )
 

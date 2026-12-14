@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# felineos-rollback: put the system back the way it was before an update.
+#
+# felineOS takes a snapshot of the system (/) before every pacman change
+# (snapper + snap-pac). Restoring one replaces the system with that snapshot;
+# your files (/home), logs and the package cache are separate and stay as they
+# are. The system you have now is kept as @old-DATE (and as a new snapshot), so
+# a restore can be undone the same way. It takes effect after a restart.
+#
+# Started from GRUB's "felineOS snapshots" menu (read-only, changes vanish on
+# restart)? Then the first choice is to keep the snapshot you started.
+#
+# Usage:
+#   felineos-rollback            menu (the panel's Undo button, Settings)
+#   felineos-rollback list       the snapshots you can restore
+#   felineos-rollback to N       restore snapshot N (root; the menu uses pkexec)
+#   felineos-rollback cleanup    delete the kept old systems (@old-*) (root)
+set -euo pipefail
+
+TOP=/run/felineos-rollback   # the whole btrfs file system, mounted for a moment
+
+die() {
+    echo "felineos-rollback: $*" >&2
+    [[ $EUID -eq 0 ]] || notify-send -a felineOS -u critical "Restore" "$*" 2>/dev/null || true
+    exit 1
+}
+notify() { notify-send -a felineOS "Restore" "$@" 2>/dev/null || true; }
+
+# The snapshot this system was started from (GRUB's snapshot menu), or "".
+booted_snapshot() {
+    sed -n 's|.*subvol="\{0,1\}/\{0,1\}@snapshots/\([0-9]*\)/snapshot.*|\1|p' /proc/cmdline
+}
+
+# A pacman command line in words: "pacman -Syu" -> "the update",
+# "pacman -S --needed steam" -> "installing steam".
+describe() {
+    local words=() w op="" names=()
+    read -r -a words <<<"$1"
+    for w in "${words[@]:1}"; do
+        if [[ $w == -* ]]; then [[ -n $op || $w == --* ]] || op=$w
+        else w=${w##*/}; names+=("${w%%-[0-9]*}"); fi
+    done
+    case $op in
+        -S*u*)  echo "the update" ;;
+        -S*|-U*) echo "installing ${names[*]:-packages}" ;;
+        -R*)    echo "removing ${names[*]:-packages}" ;;
+        *)      echo "${1#pacman }" ;;
+    esac
+}
+
+# "NUMBER<TAB>LABEL" for every snapshot worth restoring, newest first: the
+# state before each package change ("pre") and single ones (the install).
+list() {
+    local n type when desc
+    command -v snapper >/dev/null && [[ -d /.snapshots ]] \
+        || die "No snapshots here (the live USB, or a system without snapper)."
+    while IFS=$'\t' read -r n type when desc; do
+        if [[ $type == pre ]]; then
+            desc=$(describe "$desc")
+            printf '%s\tBefore %s  ·  %s\n' "$n" "${desc:0:60}" "$when"
+        else
+            printf '%s\t%s  ·  %s\n' "$n" "${desc:-Snapshot}" "$when"
+        fi
+    done < <(snapper --jsonout -c root list 2>/dev/null | jq -r '
+        [.root[] | select(.number > 0 and (.type == "pre" or .type == "single"))]
+        | sort_by(.number) | reverse | .[]
+        | [.number, .type, (.date | strptime("%Y-%m-%d %H:%M:%S") | strftime("%a %d %b %H:%M")),
+           ((.description // "") | gsub("[\t\n]"; " "))] | @tsv')
+}
+
+# --- the restore itself (root) -------------------------------------------------
+cleanup_mount() { umount "$TOP" 2>/dev/null || true; rmdir "$TOP" 2>/dev/null || true; }
+
+mount_top() {
+    local src
+    src=$(findmnt -no SOURCE /.snapshots) || die "/.snapshots isn't mounted: not a felineOS btrfs layout."
+    src=${src%%\[*}   # /dev/sda3[/@snapshots] -> /dev/sda3
+    [[ $(findmnt -no FSTYPE /.snapshots) == btrfs ]] || die "/.snapshots isn't btrfs."
+    mkdir -p "$TOP"
+    trap cleanup_mount EXIT
+    mount -o subvolid=5 "$src" "$TOP"
+    [[ -d $TOP/@ && -d $TOP/@snapshots ]] || die "Unknown btrfs layout (no @ and @snapshots)."
+}
+
+# Delete kept old systems (with the subvolumes systemd made inside them).
+delete_old() {  # delete_old [KEEP]
+    local d
+    for d in "$TOP"/@old-*; do
+        [[ -d $d && ${d##*/} != "${1:-}" ]] || continue
+        btrfs subvolume delete -R "$d" >/dev/null && echo "Deleted the old system ${d##*/}"
+    done
+}
+
+to() {
+    local n=$1 booted old
+    [[ $EUID -eq 0 ]] || die "needs root: pkexec felineos-rollback to $n"
+    [[ $n =~ ^[0-9]+$ && $n -gt 0 ]] || die "'$n' isn't a snapshot number."
+    [[ -d /.snapshots/$n/snapshot ]] || die "There's no snapshot $n."
+    booted=$(booted_snapshot)
+    mount_top
+    # A restore that's still waiting for its restart: do that first.
+    if [[ -z $booted && $(btrfs inspect-internal rootid /) != "$(btrfs inspect-internal rootid "$TOP/@")" ]]; then
+        die "A restore is already waiting: restart the computer first."
+    fi
+    # The system as it is now, as a snapshot too (when it's the normal one).
+    if [[ -z $booted ]]; then
+        snapper --no-dbus -c root create -d "Before restoring snapshot $n" -c number -u important=yes \
+            || echo "WARNING: couldn't take a snapshot of the current system (it's still kept as @old-*)" >&2
+    fi
+    old=@old-$(date +%Y%m%d-%H%M%S)
+    mv "$TOP/@" "$TOP/$old"
+    if ! btrfs subvolume snapshot "$TOP/@snapshots/$n/snapshot" "$TOP/@" >/dev/null \
+        || [[ ! -f $TOP/@/etc/fstab ]] || ! compgen -G "$TOP/@/boot/vmlinuz-*" >/dev/null; then
+        # Not a usable system: put the current one back, nothing changed.
+        [[ -d $TOP/@ ]] && btrfs subvolume delete -R "$TOP/@" >/dev/null 2>&1
+        mv "$TOP/$old" "$TOP/@"
+        die "Snapshot $n can't be restored (no kernel or /etc/fstab in it). Nothing was changed."
+    fi
+    # One old system is kept (the one replaced just now); older ones go.
+    delete_old "$old"
+    echo "Restored snapshot $n. Restart the computer to use it. (The system you had is kept as $old.)"
+}
+
+cmd_cleanup() {
+    [[ $EUID -eq 0 ]] || die "needs root: sudo felineos-rollback cleanup"
+    mount_top
+    delete_old
+}
+
+# --- menu (as the user) ---------------------------------------------------------
+menu() {
+    local entries=() nums=() n label booted pick out
+    [[ ! -d /run/archiso ]] || die "Nothing to restore on the live USB."
+    booted=$(booted_snapshot)
+    if [[ -n $booted ]]; then
+        nums+=("$booted"); entries+=("󰄬  Keep this snapshot (the one you started)  ·  #$booted")
+    fi
+    while IFS=$'\t' read -r n label; do
+        [[ -n $n && $n != "$booted" ]] || continue
+        nums+=("$n"); entries+=("󰕌  $label")
+    done < <(list)
+    (( ${#nums[@]} )) || die "No snapshots to restore yet."
+    pick=$(printf '%s\n' "${entries[@]}" | felineos-menu --dmenu --index --width 70 --prompt "Restore the system  ") || exit 0
+    [[ $pick =~ ^[0-9]+$ ]] && (( pick < ${#nums[@]} )) || exit 0
+    n=${nums[pick]}
+    pick=$(printf '%s\n' "󰕌  Restore, restart later" "󰜉  Restore and restart now" "󰅖  Cancel" \
+        | felineos-menu --dmenu --index --minimal-lines --width 60 \
+            --prompt "${entries[pick]#*  }: your files stay. Restore?  ") || exit 0
+    [[ $pick == 0 || $pick == 1 ]] || exit 0
+    notify "Restoring…" "Type your password if asked."
+    if ! out=$(pkexec /usr/bin/felineos-rollback to "$n" 2>&1); then
+        notify -u critical "Not restored" "$(tail -n 1 <<<"$out")"
+        exit 1
+    fi
+    if [[ $pick == 1 ]]; then
+        systemctl reboot
+    else
+        notify "Restored" "Restart the computer to use the restored system."
+    fi
+}
+
+case ${1:-menu} in
+    menu)    menu ;;
+    list)    list ;;
+    to)      [[ -n ${2:-} ]] || die "usage: felineos-rollback to NUMBER"; to "$2" ;;
+    cleanup) cmd_cleanup ;;
+    -h|--help|help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" ;;
+    *)       die "unknown command '$1' (see: felineos-rollback --help)" ;;
+esac
