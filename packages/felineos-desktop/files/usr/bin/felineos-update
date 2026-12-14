@@ -6,15 +6,74 @@
 # password there). The count is checked once an hour without root (checkupdates
 # syncs a private copy of the package databases).
 #
+# Before updating it shows Arch Linux's news since your last update. News that
+# asks for "manual intervention" (an update that needs a step by hand, or it
+# can break the system) stops the update until you've read it and say yes.
+#
 # Usage:
 #   felineos-update          open the update terminal (the bar button)
 #   felineos-update run      the update itself, inside that terminal
 #   felineos-update status   one line of JSON for Waybar
+#   felineos-update news     print Arch's news since the last update
 set -uo pipefail
 
 SIGNAL=8   # Waybar module "custom/update" has "signal": 8
 
 refresh_bar() { pkill -RTMIN+$SIGNAL -x waybar 2>/dev/null || true; }
+
+# When this PC was last updated: saved by `run` after each update.
+STAMP=${XDG_STATE_HOME:-$HOME/.local/state}/felineos/last-update
+
+# Arch news since the last update (or the last 30 days): a few lines per news
+# item. Exit 0 = nothing to show, 10 = news, 11 = news that needs manual
+# intervention, 1 = couldn't fetch it (offline).
+news() {
+    python3 -I - "$STAMP" <<'EOF'
+import email.utils, html, os, re, sys, time, urllib.request, xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+
+def last_update():
+    try:  # our own stamp
+        return datetime.fromisoformat(open(sys.argv[1]).read().strip())
+    except Exception:
+        pass
+    try:  # pacman's log: the last full system upgrade
+        last = None
+        with open("/var/log/pacman.log", errors="replace") as f:
+            for line in f:
+                if "starting full system upgrade" in line:
+                    last = line[1:line.index("]")]
+        if last:
+            return datetime.strptime(last, "%Y-%m-%dT%H:%M:%S%z")
+    except Exception:
+        pass
+    return datetime.now(timezone.utc) - timedelta(days=30)
+
+since = last_update()
+try:
+    url = os.environ.get("FELINEOS_NEWS_URL", "https://archlinux.org/feeds/news/")   # (tests)
+    req = urllib.request.Request(url, headers={"User-Agent": "felineos-update"})
+    root = ET.fromstring(urllib.request.urlopen(req, timeout=10).read())
+except Exception:
+    sys.exit(1)
+
+manual = False
+shown = 0
+for item in root.iter("item"):
+    date = email.utils.parsedate_to_datetime(item.findtext("pubDate", ""))
+    if date <= since:
+        continue
+    title = item.findtext("title", "").strip()
+    text = html.unescape(re.sub(r"<[^>]+>", "", item.findtext("description", "")))
+    needs_hand = "manual intervention" in (title + " " + text).lower()
+    manual |= needs_hand
+    mark = "\033[1;31m[read this first]\033[0m " if needs_hand else ""
+    print(f"  {mark}\033[1m{title}\033[0m  ({date:%d %b %Y})")
+    print(f"    {item.findtext('link', '').strip()}")
+    shown += 1
+sys.exit(11 if manual else 10 if shown else 0)
+EOF
+}
 
 # The live USB runs from RAM: updating it would fill that RAM, and a kernel
 # update deletes the running kernel's modules (then the installer can't even
@@ -52,10 +111,37 @@ run() {
     printf '\e]2;felineOS update\a'   # terminal title
     echo "=^.^=  felineOS update"
     echo
+    # Arch's news first: some updates need a step by hand.
+    local rc
+    news > /tmp/felineos-news.$$ 2>/dev/null; rc=$?
+    if (( rc == 10 || rc == 11 )); then
+        echo "Arch Linux news since your last update:"
+        echo
+        cat /tmp/felineos-news.$$
+        echo
+    fi
+    rm -f /tmp/felineos-news.$$
+    if (( rc == 11 )); then
+        echo "One of these needs MANUAL INTERVENTION: open its link and read it before updating."
+        echo "It says what to do (often: nothing, or one command before or after the update)."
+        echo
+        local answer
+        read -r -p "Read it and want to update now? [y/N] " answer
+        if [[ ! $answer =~ ^[yY] ]]; then
+            echo "Not updated. Click the update button again when you're ready."
+            read -rsn1 -p "Press any key to close this window."
+            return 0
+        fi
+        echo
+    elif (( rc == 1 )); then
+        echo "(Couldn't check Arch's news: offline?)"
+        echo
+    fi
     # -Syu updates everything: Arch packages, felineOS packages, kernels.
     if sudo pacman -Syu; then
         echo
         echo "Done: your system is up to date."
+        mkdir -p "${STAMP%/*}" && date -Iseconds > "$STAMP"
         # A new kernel or core system parts only take effect after a reboot.
         if [[ ! -d /usr/lib/modules/$(uname -r) ]]; then
             echo "A new kernel was installed: restart the computer to use it."
@@ -89,6 +175,7 @@ case ${1:-open} in
         exec kitty --class felineos-update -e felineos-update run ;;
     run)    run ;;
     status) status ;;
+    news)   news; rc=$?; (( rc == 0 )) && echo "No Arch news since your last update."; (( rc == 1 )) && echo "Couldn't check Arch's news (offline?)." >&2; exit $(( rc == 1 )) ;;
     -h|--help|help) sed -n '2,/^set -uo/{/^set -uo/d;s/^# \{0,1\}//;p}' "$0" ;;
     *)      echo "felineos-update: unknown command '$1' (see: felineos-update --help)" >&2; exit 1 ;;
 esac
