@@ -76,7 +76,7 @@ hl.on("monitor.added", bestRefresh)  -- at startup and on hotplug
 ---- THEME ----
 ---------------
 
--- The user's theme (written by felineos-theme) wins over the default (Tabby).
+-- The user's theme (written by felineos-theme) wins over the default (Forest).
 local function themeFile(rel)
     local user = configHome .. "/felineos/theme/" .. rel
     if fileExists(user) then return user end
@@ -377,6 +377,19 @@ hl.window_rule({
     },
     no_focus = true,
 })
+
+
+------------------
+---- KEYBOARD ----
+------------------
+
+-- The keyboard layout chosen in the installer or Settings > Keyboard
+-- (felineos-keyboard) wins over the "us" default in INPUT above.
+-- (pcall: a broken hand-edited keyboard.lua must not stop the rest of this config)
+if fileExists(configHome .. "/hypr/keyboard.lua") then
+    local ok, err = pcall(dofile, configHome .. "/hypr/keyboard.lua")
+    if not ok then print("felineOS: ignoring keyboard.lua: " .. tostring(err)) end
+end
 
 
 ---------------------------

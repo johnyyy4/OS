@@ -4,7 +4,7 @@
 # A theme is a palette file (/usr/share/felineos/themes/*.palette: a few named
 # hex colors). This script fills the palette into the templates in
 # /usr/share/felineos/theme-templates and writes the results:
-#   - default theme (Tabby): /usr/share/felineos/config, generated when the
+#   - default theme (Forest): /usr/share/felineos/config, generated when the
 #     package is built
 #   - the user's theme: ~/.config/felineos/theme, which wins over the default
 #     (Hyprland and the felineOS wrappers look there first, fuzzel finds it via
@@ -98,7 +98,7 @@ palette_for() {
 }
 
 current() {
-    if [[ -f $USER_DIR/current ]]; then cat "$USER_DIR/current"; else echo Tabby; fi
+    if [[ -f $USER_DIR/current ]]; then cat "$USER_DIR/current"; else echo Forest; fi
 }
 
 # Restart/reload whatever is running so the new colors show right away.
@@ -220,7 +220,8 @@ ask_color() {
 
 # The accent in use now (the color wheel starts there).
 accent_now() {
-    if [[ -f $USER_DIR/accent ]]; then cat "$USER_DIR/accent"; else echo ff8c42; fi
+    if [[ -f $USER_DIR/accent ]]; then cat "$USER_DIR/accent"
+    else palette_values "$THEMES/forest.palette" | sed -n 's/^accent=//p'; fi   # the default theme
 }
 
 # One theme change at a time (felineos-waybar and -mako both refresh at login).
@@ -294,7 +295,7 @@ cmd_reset() {
     [[ -n $USER_DIR && $USER_DIR == */felineos/theme ]] || die "refusing to delete $USER_DIR"
     lock
     rm -rf "$USER_DIR"
-    load_palette "$THEMES/tabby.palette"
+    load_palette "$THEMES/forest.palette"
     set_gtk_accent "${P[gtk_accent]}"
     reload_apps
     echo "Theme: ${P[name]} (default)"
@@ -319,7 +320,7 @@ cmd_menu() {
         hex=$(ask_color) || exit 0
         from_color "$hex"
     elif (( idx < ${#files[@]} )); then
-        if [[ ${files[idx]} == "$THEMES/tabby.palette" ]]; then cmd_reset; else cmd_set "${files[idx]}"; fi
+        if [[ ${files[idx]} == "$THEMES/forest.palette" ]]; then cmd_reset; else cmd_set "${files[idx]}"; fi
     fi
 }
 

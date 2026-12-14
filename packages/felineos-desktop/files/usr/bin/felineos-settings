@@ -10,6 +10,7 @@ items=(
     "󰂯  Bluetooth|blueman-manager"
     "󰍹  Displays (resolution, refresh rate, scale)|nwg-displays"
     "󰕾  Sound|pavucontrol"
+    "󰌌  Keyboard layout|felineos-keyboard"
     "󰸉  Wallpaper|felineos-wallpaper"
     "󰏘  Colors (theme, from the wallpaper, pick a color)|felineos-theme"
     "󰉼  Appearance (GTK theme, icons, cursor, fonts)|nwg-look"

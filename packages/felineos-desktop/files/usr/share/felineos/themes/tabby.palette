@@ -1,4 +1,4 @@
-# felineOS theme palette: "Tabby" (the default). Orange tabby on dark warm brown.
+# felineOS theme palette: "Tabby". Orange tabby on dark warm brown.
 # Colors are hex RRGGBB without '#'. Used by felineos-theme to generate the
 # configs of Hyprland, Waybar, fuzzel, mako, kitty and hyprlock.
 name="Tabby"

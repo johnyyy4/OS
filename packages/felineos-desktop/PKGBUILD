@@ -1,10 +1,10 @@
 # Maintainer: felineOS team (johnyyy4, pokoplokop2008)
 # felineOS Hyprland desktop: pulls in the desktop apps and installs the default
-# "Tabby" theme as system-wide defaults in /etc/xdg (users override in ~/.config).
+# "Forest" theme as system-wide defaults in /etc/xdg (users override in ~/.config).
 pkgname=felineos-desktop
-pkgver=0.10.0
+pkgver=0.11.0
 pkgrel=1
-pkgdesc="felineOS Hyprland desktop: default configs, Tabby theme and wallpapers"
+pkgdesc="felineOS Hyprland desktop: default configs, Forest theme and wallpapers"
 arch=('any')
 url="https://github.com/johnyyy4/OS"
 license=('GPL-3.0-or-later')
@@ -51,8 +51,8 @@ package() {
         esac
     done
 
-    # Default theme (Tabby): fill the theme templates into /usr/share/felineos/config.
+    # Default theme (Forest): fill the theme templates into /usr/share/felineos/config.
     FELINEOS_THEME_TEMPLATES="$pkgdir/usr/share/felineos/theme-templates" \
         bash "$pkgdir/usr/bin/felineos-theme" render \
-        "$pkgdir/usr/share/felineos/themes/tabby.palette" "$pkgdir/usr/share/felineos/config"
+        "$pkgdir/usr/share/felineos/themes/forest.palette" "$pkgdir/usr/share/felineos/config"
 }

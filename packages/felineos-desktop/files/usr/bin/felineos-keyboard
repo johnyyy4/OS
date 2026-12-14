@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# felineos-keyboard: keyboard layout (Settings > Keyboard).
+#
+# Writes ~/.config/hypr/keyboard.lua, which felineOS's hyprland.lua loads (the
+# installer writes the same file), and reloads Hyprland so it applies at once.
+# The login screen and text consoles use the system's console keymap: when the
+# main layout changes, that's updated too (asks for your password).
+#
+# Usage:
+#   felineos-keyboard               menu
+#   felineos-keyboard set LAYOUT[:VARIANT] [SECOND]   e.g. set pl, set de:nodeadkeys us
+#   felineos-keyboard current       print the current layout(s)
+set -euo pipefail
+
+FILE=${XDG_CONFIG_HOME:-$HOME/.config}/hypr/keyboard.lua
+LST=/usr/share/xkeyboard-config-2/rules/evdev.lst
+# Layouts that can't type Latin letters (the same list as the installer's).
+NONLATIN=" ru ua by bg mk rs gr il th la kh mm ge am kz kg tj mn uz ir af iq sy eg ma pk lk bd np et bt mv "
+
+die() { notify-send -a felineOS "Keyboard" "$*" 2>/dev/null || true; echo "felineos-keyboard: $*" >&2; exit 1; }
+
+# "layout<TAB>variant<TAB>name" for every layout and variant. Read once into
+# $DB (pipes into an `awk ... exit` would fail under pipefail).
+read_layouts() {
+    awk '
+        /^! layout/  { m = "l"; next }
+        /^! variant/ { m = "v"; next }
+        /^!/         { m = ""; next }
+        m == "l" && NF >= 2 { n = $0; sub(/^ *[^ ]+ +/, "", n); print $1 "\t\t" n }
+        m == "v" && NF >= 3 { l = $2; sub(/:$/, "", l); n = $0; sub(/^ *[^ ]+ +[^ ]+ +/, "", n); print l "\t" $1 "\t" n }
+    ' "$LST"
+}
+DB=$(read_layouts)
+all_layouts() { printf '%s\n' "$DB"; }
+
+# Current values from keyboard.lua: sets LAYOUTS and VARIANTS ("us" / "" without it).
+read_current() {
+    LAYOUTS=us VARIANTS=""
+    [[ -f $FILE ]] || return 0
+    LAYOUTS=$(sed -n 's/.*kb_layout *= *"\([^"]*\)".*/\1/p' "$FILE" | head -1)
+    VARIANTS=$(sed -n 's/.*kb_variant *= *"\([^"]*\)".*/\1/p' "$FILE" | head -1)
+    [[ -n $LAYOUTS ]] || LAYOUTS=us
+}
+
+name_of() {  # name_of LAYOUT VARIANT
+    awk -F'\t' -v l="$1" -v v="$2" '$1 == l && $2 == v {print $3; exit}' <<<"$DB"
+}
+
+valid() {  # valid LAYOUT VARIANT
+    [[ $1 =~ ^[a-z][a-z0-9_]{1,15}$ ]] || return 1   # latam, brai too
+    [[ -z $2 || $2 =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+    [[ -n $(name_of "$1" "$2") ]]
+}
+
+current() {
+    read_current
+    local l1=${LAYOUTS%%,*} v1=${VARIANTS%%,*} out
+    out=$(name_of "$l1" "$v1")
+    [[ $LAYOUTS == *,* ]] && out+=" + $(name_of "${LAYOUTS#*,}" "")"
+    echo "${out:-$LAYOUTS}"
+}
+
+# (the same function as in the felineOS installer)
+# Console keymap (text console + login screen) for an XKB layout and variant:
+# the password typed at the login screen must give the same characters as in
+# the desktop. Uses systemd's own XKB -> console table (kbd-model-map).
+console_keymap() {
+    local l=$1 v=${2:-} km cands="" keymaps
+    keymaps=$(localectl list-keymaps 2>/dev/null || true)
+    [[ -n $v ]] || v=-
+    # Table entries for layout L with variant V (- = none; * = any), the one
+    # named like the layout first (dk before dk-latin1); "same": only that one.
+    _kbd_table() {
+        awk -v l="$l" -v v="$1" -v same="${2:-}" '
+            /^#/ || NF < 4 { next }
+            {   split($2, ls, ","); split($4, vs, ",")
+                var = ($4 == "-") ? "-" : vs[1]
+                if (ls[1] != l || (v != "*" && var != v) || var == "") next
+                if ($1 == l) print $1; else if (same == "") rest = rest $1 "\n" }
+            END { printf "%s", rest }
+        ' /usr/share/systemd/kbd-model-map 2>/dev/null || true
+    }
+    # Ours first: the table has none for these, or only one that toggles to US.
+    if [[ $v == - ]]; then
+        case $l in
+            gb) cands=uk ;; cz) cands=cz-qwertz ;; se) cands=sv-latin1 ;; no) cands=no-latin1 ;;
+            at) cands=de-latin1 ;; ch) cands=de_CH-latin1 ;; ba) cands=croat ;; md) cands=ro ;; mt) cands=uk ;;
+        esac
+    fi
+    cands+=$'\n'$(_kbd_table "$v")
+    # A variant with its own console keymap (dvorak, colemak, fr-bepo), else the layout's.
+    [[ $v == - ]] || cands+=$'\n'"$l-$v"$'\n'"$v"$'\n'$(_kbd_table -)
+    # A keymap named like the layout, if the table says it is that layout (lv; not
+    # et, which is Estonian, for Amharic).
+    cands+=$'\n'$(_kbd_table '*' same)
+    while read -r km; do
+        if [[ -n $km ]] && grep -qx -- "$km" <<<"$keymaps"; then echo "$km"; return 0; fi
+    done <<<"$cands"
+    echo us
+}
+
+# set LAYOUT VARIANT SECOND
+apply() {
+    local l=$1 v=$2 second=$3 layouts variants options="" km old_km
+    valid "$l" "$v" || die "Unknown layout '$l${v:+:$v}'."
+    [[ -z $second || $second == "$l" ]] && second=""
+    [[ -z $second ]] || valid "$second" "" || die "Unknown layout '$second'."
+    layouts=$l variants=$v
+    if [[ -n $second ]]; then layouts+=",$second"; variants+=","; options="grp:alt_shift_toggle"; fi
+    mkdir -p "${FILE%/*}"
+    cat >"$FILE" <<EOF
+-- Keyboard layout (written by felineos-keyboard: Settings > Keyboard).
+hl.config({ input = { kb_layout = "$layouts", kb_variant = "$variants", kb_options = "$options" } })
+EOF
+    hyprctl reload >/dev/null 2>&1 || true
+    # Login screen + text consoles: the same keys must give the same password
+    # there. pkexec shows the password dialog (localectl alone doesn't, outside a terminal).
+    km=$(console_keymap "$l" "$v")
+    old_km=$(sed -n 's/^KEYMAP=//p' /etc/vconsole.conf 2>/dev/null | tr -d '"' | head -1)
+    if [[ $km != "${old_km:-us}" ]]; then
+        pkexec /usr/bin/localectl set-keymap --no-convert "$km" 2>/dev/null || true
+    fi
+    notify-send -a felineOS "Keyboard" "$(current)${second:+ (switch with Alt+Shift)}" 2>/dev/null || true
+}
+
+menu() {
+    local pick l v second cur
+    read_current
+    cur=$(current)
+    l=${LAYOUTS%%,*} v=${VARIANTS%%,*} second=""
+    [[ $LAYOUTS == *,* ]] && second=${LAYOUTS#*,}
+    pick=$(printf '%s\n' "󰌌  Layout…  (now: ${cur%% + *})" \
+        "󰌓  Second layout, switch with Alt+Shift…  (${second:-none})" \
+        | felineos-menu --dmenu --minimal-lines --index --prompt "Keyboard  ") || exit 0
+    case $pick in
+        0)
+            pick=$(all_layouts | awk -F'\t' '{printf "%-6s %s\t%s\t%s\n", toupper($1), $3, $1, $2}' \
+                | cut -f1 | felineos-menu --dmenu --index --prompt "Layout  ") || exit 0
+            [[ $pick =~ ^[0-9]+$ ]] || exit 0
+            IFS=$'\t' read -r l v _ < <(all_layouts | sed -n "$((pick + 1))p")
+            # No Latin letters (Russian, Greek ...): English (US) as the second
+            # layout, like the installer does, unless there is one already.
+            if [[ -z $second && $NONLATIN == *" $l "* ]]; then second=us; fi
+            ;;
+        1)
+            pick=$( { echo "None"; all_layouts | awk -F'\t' '$2 == "" {printf "%-6s %s\n", toupper($1), $3}'; } \
+                | felineos-menu --dmenu --index --prompt "Second layout  ") || exit 0
+            [[ $pick =~ ^[0-9]+$ ]] || exit 0
+            if (( pick == 0 )); then second=""
+            else second=$(all_layouts | awk -F'\t' '$2 == "" {print $1}' | sed -n "${pick}p"); fi
+            ;;
+        *) exit 0 ;;
+    esac
+    apply "$l" "$v" "$second"
+}
+
+case ${1:-menu} in
+    menu) menu ;;
+    current) current ;;
+    set)
+        [[ $# -ge 2 ]] || die "usage: felineos-keyboard set LAYOUT[:VARIANT] [SECOND]"
+        apply "${2%%:*}" "$([[ $2 == *:* ]] && echo "${2#*:}")" "${3:-}" ;;
+    -h|--help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" ;;
+    *) die "unknown command '$1'" ;;
+esac

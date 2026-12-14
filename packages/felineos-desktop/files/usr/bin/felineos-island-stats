@@ -366,6 +366,10 @@ class Gpu:
 
 
 def clock_item():
+    # Read /etc/localtime again: Python keeps the timezone it started with, and the
+    # live USB only learns its timezone once it's online (felineos-live-timezone),
+    # after the island has started; also a timezone changed with timedatectl.
+    time.tzset()
     now = time.localtime()
     return {"text": time.strftime("%H:%M", now), "label": "Time",
             "detail": time.strftime("%a %d %b", now)}

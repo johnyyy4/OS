@@ -21,7 +21,6 @@ TAG=repo-x86_64
 DB=felineos
 
 cd "$(dirname "$(readlink -f "$0")")/.."
-ROOT=$(pwd)
 
 die()  { echo "ERROR: $*" >&2; exit 1; }
 info() { echo "==> $*"; }
@@ -64,7 +63,8 @@ if [[ -z $KEY ]]; then
     done
     [[ -n $KEY ]] || die "none of the felineOS signing keys is on this computer (GNUPGHOME=${GNUPGHOME:-~/.gnupg})"
 fi
-printf '%s\n' "${TRUSTED[@]}" | grep -qx "$KEY" || die "$KEY is not a trusted felineOS key"
+is_trusted() { grep -qxF -- "$1" <<<"$(printf '%s\n' "${TRUSTED[@]}")"; }   # (no pipe: pipefail)
+is_trusted "$KEY" || die "$KEY is not a trusted felineOS key"
 gpg --batch --list-secret-keys "$KEY" >/dev/null 2>&1 || die "no secret key for $KEY"
 info "Signing with $KEY"
 
@@ -82,7 +82,7 @@ verify_sig() {  # file sig -> ok only if signed by a trusted felineOS key
         || die "bad signature on $(basename "$1")"
     local signer
     signer=$(awk '$2=="VALIDSIG"{print $NF}' <<<"$status")
-    printf '%s\n' "${TRUSTED[@]}" | grep -qx "$signer" || die "$(basename "$1") signed by untrusted key $signer"
+    [[ -n $signer ]] && is_trusted "$signer" || die "$(basename "$1") signed by untrusted key ${signer:-(none)}"
 }
 
 # --- currently published state ---------------------------------------------------

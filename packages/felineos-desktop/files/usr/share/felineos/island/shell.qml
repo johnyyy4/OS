@@ -16,9 +16,10 @@ ShellRoot {
     id: root
 
     property var items: []
+    // Forest (the default theme) until the theme's colors are read.
     property var colors: ({
-        base: "#1e1b18", surface: "#2a2521", muted: "#4a423b", text: "#f3e9df",
-        subtext: "#a89a8e", accent: "#ff8c42", accent2: "#ffc15e", urgent: "#ff5c5c"
+        base: "#13201a", surface: "#1c2e25", muted: "#35503f", text: "#e6f0e8",
+        subtext: "#9fb5a6", accent: "#a8e07f", accent2: "#e6d48a", urgent: "#ff6b5c"
     })
     readonly property string font: "JetBrainsMono Nerd Font"
 

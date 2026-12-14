@@ -10,5 +10,5 @@ dofile("/usr/share/felineos/config/hypr/hyprland.lua")
 
 -- Examples (remove the "--" to enable):
 -- hl.config({ general = { gaps_out = 20 } })
--- hl.config({ input = { kb_layout = "pl" } })
+-- hl.config({ input = { kb_layout = "pl" } })   (easier: Settings > Keyboard layout)
 -- hl.bind("SUPER + T", hl.dsp.exec_cmd("thunar"))
