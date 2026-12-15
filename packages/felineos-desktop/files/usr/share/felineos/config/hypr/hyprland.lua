@@ -279,6 +279,7 @@ hl.bind(mainMod .. " + SHIFT + E", hl.dsp.exec_cmd("felineos-power"))
 hl.bind(mainMod .. " + L", hl.dsp.exec_cmd("felineos-lock"))
 hl.bind(mainMod .. " + E", hl.dsp.exec_cmd(fileManager))
 hl.bind(mainMod .. " + V", hl.dsp.window.float({ action = "toggle" }))
+hl.bind(mainMod .. " + F", hl.dsp.window.fullscreen({ action = "toggle" }))
 hl.bind(mainMod .. " + Space", hl.dsp.exec_cmd(menu))
 hl.bind(mainMod .. " + A", hl.dsp.exec_cmd(menu))       -- apps, like Super+Space
 hl.bind(mainMod .. " + G", hl.dsp.exec_cmd("steam"))
@@ -379,6 +380,15 @@ hl.window_rule({
     name  = "felineos-games-tearing-content",
     match = { content = "game" },
     immediate = true,
+})
+
+-- A fullscreen window (a game, a video) keeps the screen from dimming, locking
+-- and turning off (hypridle.conf): playing with only a controller doesn't count
+-- as using the PC, and not every game says it's busy by itself.
+hl.window_rule({
+    name  = "felineos-fullscreen-no-idle",
+    match = { class = ".*" },
+    idle_inhibit = "fullscreen",
 })
 
 hl.window_rule({

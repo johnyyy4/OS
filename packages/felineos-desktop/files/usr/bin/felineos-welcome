@@ -18,13 +18,18 @@ STARTUP=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/welcome-at-startup
 PATTERN='^qs -p [^ ]*/felineos/welcome/shell\.qml$'
 
 data() {
-    local themes wallpapers steam=false live=false
+    local themes wallpaper wallpapers steam=false live=false
     themes=$(felineos-theme list-json 2>/dev/null) || themes='[]'
-    wallpapers=$(felineos-wallpaper list 2>/dev/null | jq -Rcs 'split("\n") | map(select(. != ""))') || wallpapers='[]'
+    wallpaper=$(felineos-wallpaper path 2>/dev/null)
+    # The first 30 pictures (thumbnails take memory; the rest: "Choose a file…"),
+    # plus the one in use if it's not among them.
+    wallpapers=$(felineos-wallpaper list 2>/dev/null | jq -Rcs --arg cur "$wallpaper" '
+        split("\n") | map(select(. != "")) | .[:30]
+        | if $cur == "" or any(.[]; . == $cur) then . else . + [$cur] end') || wallpapers='[]'
     [[ -x /usr/bin/steam ]] && steam=true
     [[ -d /run/archiso ]] && live=true
     jq -cn --argjson themes "$themes" --arg theme "$(felineos-theme current 2>/dev/null)" \
-        --argjson wallpapers "$wallpapers" --arg wallpaper "$(felineos-wallpaper path 2>/dev/null)" \
+        --argjson wallpapers "$wallpapers" --arg wallpaper "$wallpaper" \
         --arg colors "$(felineos-theme path island/colors.json 2>/dev/null)" \
         --argjson steam "$steam" --argjson live "$live" --argjson startup "$([[ -f $STARTUP ]] && echo true || echo false)" \
         '{themes: $themes, theme: $theme, wallpapers: $wallpapers, wallpaper: $wallpaper, colors: $colors,

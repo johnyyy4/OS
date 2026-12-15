@@ -15,13 +15,39 @@ import Quickshell.Wayland
 ShellRoot {
     id: root
 
+    // The latest stats, and their ids in order: the ids are the model of the
+    // rows below, so the rows stay (and their meters glide) while the numbers
+    // change; they're only rebuilt when the items themselves change.
     property var items: []
+    property var ids: []
+    readonly property var byId: {
+        const m = {}
+        for (const it of items) m[it.id] = it
+        return m
+    }
     // Forest (the default theme) until the theme's colors are read.
     property var colors: ({
         base: "#13201a", surface: "#1c2e25", muted: "#35503f", text: "#e6f0e8",
         subtext: "#9fb5a6", accent: "#a8e07f", accent2: "#e6d48a", urgent: "#ff6b5c"
     })
     readonly property string font: "JetBrainsMono Nerd Font"
+
+    // A fullscreen window (a game) on every screen hides the island everywhere:
+    // then the stats aren't read at all, so nothing runs in the background.
+    readonly property bool hidden: {
+        const monitors = Hyprland.monitors.values   // (re-check when screens come and go)
+        const screens = Quickshell.screens
+        if (!screens.length || !monitors.length) return false
+        for (const s of screens) {
+            const ws = Hyprland.monitorFor(s)?.activeWorkspace ?? null
+            if (!(ws && ws.hasFullscreen)) return false
+        }
+        return true
+    }
+    onHiddenChanged: {
+        if (hidden) stats.running = false
+        else if (!stats.running) stats.running = true
+    }
 
     // The data: one JSON line every 2 seconds.
     Process {
@@ -33,13 +59,18 @@ ShellRoot {
                 let msg
                 try { msg = JSON.parse(line) } catch (e) { return }
                 if (msg.colors && msg.colors.base) root.colors = msg.colors
-                if (msg.items) root.items = msg.items
+                if (msg.items) {
+                    root.items = msg.items
+                    const ids = msg.items.map(it => it.id)
+                    if (ids.join("\n") !== root.ids.join("\n")) root.ids = ids
+                }
             }
         }
-        // It should never stop; if it does (e.g. killed), start it again.
-        onExited: restart.start()
+        // It should never stop while the island shows; if it does (e.g. killed),
+        // start it again.
+        onExited: if (!root.hidden) restart.start()
     }
-    Timer { id: restart; interval: 3000; onTriggered: stats.running = true }
+    Timer { id: restart; interval: 3000; onTriggered: if (!root.hidden) stats.running = true }
 
     Variants {
         model: Quickshell.screens
@@ -99,21 +130,22 @@ ShellRoot {
                     Behavior on opacity { NumberAnimation { duration: 150 } }
 
                     Repeater {
-                        model: root.items
+                        model: root.ids
                         Row {
-                            required property var modelData
-                            readonly property bool isClock: modelData.id === "clock"
+                            required property string modelData
+                            readonly property var d: root.byId[modelData] || ({})
+                            readonly property bool isClock: modelData === "clock"
                             spacing: 5
                             Text {
                                 visible: !parent.isClock
-                                text: parent.modelData.icon
+                                text: parent.d.icon || ""
                                 color: root.colors.accent
                                 font.family: root.font
                                 font.pixelSize: 14
                                 anchors.verticalCenter: parent.verticalCenter
                             }
                             Text {
-                                text: parent.modelData.text
+                                text: parent.d.text || ""
                                 color: parent.isClock ? root.colors.accent2 : root.colors.text
                                 font.family: root.font
                                 font.pixelSize: 13
@@ -136,10 +168,12 @@ ShellRoot {
                     Behavior on opacity { NumberAnimation { duration: 200 } }
 
                     Repeater {
-                        model: root.items
+                        model: root.ids
                         Item {
-                            required property var modelData
-                            readonly property bool isClock: modelData.id === "clock"
+                            id: row
+                            required property string modelData
+                            readonly property var d: root.byId[modelData] || ({})
+                            readonly property bool isClock: modelData === "clock"
                             width: details.width
                             height: isClock ? 40 : 22
 
@@ -149,14 +183,14 @@ ShellRoot {
                                 spacing: 12
                                 anchors.verticalCenter: parent.verticalCenter
                                 Text {
-                                    text: modelData.text
+                                    text: row.d.text || ""
                                     color: root.colors.accent2
                                     font.family: root.font
                                     font.pixelSize: 26
                                     font.bold: true
                                 }
                                 Text {
-                                    text: modelData.detail
+                                    text: row.d.detail || ""
                                     color: root.colors.subtext
                                     font.family: root.font
                                     font.pixelSize: 14
@@ -171,39 +205,39 @@ ShellRoot {
                                 anchors.verticalCenter: parent.verticalCenter
                                 Text {
                                     width: 20
-                                    text: modelData.icon
+                                    text: row.d.icon || ""
                                     color: root.colors.accent
                                     font.family: root.font
                                     font.pixelSize: 15
                                 }
                                 Text {
                                     width: 80
-                                    text: modelData.label || ""
+                                    text: row.d.label || ""
                                     color: root.colors.subtext
                                     font.family: root.font
                                     font.pixelSize: 13
                                     elide: Text.ElideRight
                                 }
                                 Text {
-                                    width: modelData.level !== undefined ? 150 : 246
-                                    text: modelData.detail || modelData.text
+                                    width: row.d.level !== undefined ? 150 : 246
+                                    text: row.d.detail || row.d.text || ""
                                     color: root.colors.text
                                     font.family: root.font
                                     font.pixelSize: 13
                                     elide: Text.ElideRight
                                 }
                                 Rectangle {
-                                    visible: modelData.level !== undefined
+                                    visible: row.d.level !== undefined
                                     width: 86
                                     height: 6
                                     radius: 3
                                     anchors.verticalCenter: parent.verticalCenter
                                     color: root.colors.muted
                                     Rectangle {
-                                        width: parent.width * Math.max(0, Math.min(1, modelData.level || 0))
+                                        width: parent.width * Math.max(0, Math.min(1, row.d.level || 0))
                                         height: parent.height
                                         radius: 3
-                                        color: (modelData.level || 0) > 0.85 ? root.colors.urgent : root.colors.accent
+                                        color: (row.d.level || 0) > 0.85 ? root.colors.urgent : root.colors.accent
                                         Behavior on width { NumberAnimation { duration: 400 } }
                                     }
                                 }

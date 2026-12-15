@@ -11,7 +11,8 @@
 #   felineos-panel start      start it hidden (at login; restarts a running one)
 #   felineos-panel --stop     stop it
 #   felineos-panel info       one line of JSON about this PC (used by the panel)
-#   felineos-panel updates    one line of JSON about updates (used by the panel)
+#   felineos-panel updates [--fresh]   one line of JSON about updates (used by
+#                             the panel; --fresh: check now, not the last result)
 set -uo pipefail
 
 PATTERN='^qs -p [^ ]*/felineos/panel/shell\.qml$'
@@ -73,14 +74,14 @@ info() {
 }
 
 # felineOS's own packages (installed version, and the new one if there is one),
-# plus how many updates there are in total.
+# plus how many updates there are in total (felineos-update's shared check).
 updates() {
     local list rc pkgs state
     pkgs=$(pacman -Q 2>/dev/null | awk '$1 ~ /^felineos-/')
     if [[ -d /run/archiso ]]; then
         state=live
     else
-        list=$(checkupdates 2>/dev/null); rc=$?
+        list=$(felineos-update list "${1:-}"); rc=$?
         case $rc in
             0) state=pending ;;
             2) state=uptodate ;;
@@ -100,7 +101,7 @@ case ${1:-toggle} in
     start)   start ;;
     --stop)  pkill -u "$(id -u)" -f "$PATTERN" 2>/dev/null; exit 0 ;;
     info)    info ;;
-    updates) updates ;;
+    updates) updates "${2:-}" ;;
     -h|--help|help) sed -n '2,/^set -uo/{/^set -uo/d;s/^# \{0,1\}//;p}' "$0" ;;
     *)       echo "felineos-panel: unknown command '$1' (see: felineos-panel --help)" >&2; exit 1 ;;
 esac

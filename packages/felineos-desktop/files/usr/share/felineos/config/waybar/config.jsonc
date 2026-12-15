@@ -47,14 +47,16 @@
         "states": { "warning": 25, "critical": 10 }
     },
     "tray": { "spacing": 8 },
-    // Updates: pacman icon + count, checked hourly; click = update everything (felineos-update).
+    // Updates: pacman icon + count; click = update everything (felineos-update).
+    // Asks every 5 minutes, but the package lists are only downloaded once an
+    // hour (or after a failed check, or a pacman change); right-click checks now.
     "custom/update": {
         "exec": "felineos-update status",
         "return-type": "json",
-        "interval": 3600,
+        "interval": 300,
         "signal": 8,
         "on-click": "felineos-update",
-        "on-click-right": "pkill -RTMIN+8 -x waybar"
+        "on-click-right": "felineos-update refresh"
     },
     "custom/settings": {
         "format": "󰒓",

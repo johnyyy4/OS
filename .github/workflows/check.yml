@@ -2,6 +2,8 @@
 #   - shellcheck on every shell script (warnings and errors)
 #   - bash -n (syntax) on every shell script
 #   - luac -p on the Hyprland config
+#   - syntax of the QML windows (island, panel, welcome, installer) and the
+#     Python tools: an error there breaks them without any other warning
 #   - builds every package in packages/ like build.sh does, then checks the
 #     theme files the felineos-desktop build renders (Lua and JSON)
 # Nothing is published from here: publishing stays scripts/publish-repo.sh,
@@ -22,7 +24,7 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install tools
-        run: pacman -Syu --noconfirm --needed base-devel git shellcheck lua jq
+        run: pacman -Syu --noconfirm --needed base-devel git shellcheck lua jq python qt6-declarative
 
       - uses: actions/checkout@v4
 
@@ -44,6 +46,19 @@ jobs:
         run: |
           luac -p packages/felineos-desktop/files/usr/share/felineos/config/hypr/hyprland.lua \
                   packages/felineos-desktop/files/etc/skel/.config/hypr/hyprland.lua
+
+      - name: QML and Python syntax
+        run: |
+          # qmllint's other warnings need Quickshell's types; syntax errors don't.
+          status=0
+          for f in $(git ls-files '*.qml'); do
+            out=$(/usr/lib/qt6/bin/qmllint "$f" 2>&1 || true)
+            if grep -q '\[syntax\]' <<<"$out"; then grep -A2 '\[syntax\]' <<<"$out"; status=1; fi
+          done
+          for f in $(git ls-files 'packages/*/files/usr/bin/*'); do
+            if head -n1 "$f" | grep -q python; then python -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$f" || status=1; fi
+          done
+          exit $status
 
       - name: Build packages
         run: |

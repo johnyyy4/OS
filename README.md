@@ -55,7 +55,7 @@ Install types:
 It picks the fastest mirrors for your country, then installs:
 
 - btrfs (zstd compression) with subvolumes `@`, `@home`, `@log`, `@pkg`, `@snapshots`
-- snapper snapshots before and after every pacman update (snap-pac), bootable from the GRUB menu ("felineOS snapshots"); **Undo** in the felineOS panel (or Settings > Restore the system) puts the system back to one of them (your files stay)
+- snapper snapshots before and after every pacman update (snap-pac), bootable from the GRUB menu ("felineOS snapshots"); **Undo** in the felineOS panel (or Settings > Restore the system) puts the system back to one of them (your files stay). It first saves the current system as a snapshot ("Before restoring …"), so a restore can be undone the same way
 - linux-zen, with linux-lts as a fallback under "Advanced options"
 - GRUB for UEFI and BIOS, zram swap (tuned like Fedora/CachyOS: swappiness 180), greetd + tuigreet login, NetworkManager
 - pacman with 10 parallel downloads and colors; makepkg builds on all CPU cores
@@ -81,7 +81,7 @@ There is no desktop right-click menu (Hyprland has no desktop to click). Setting
 | Power mode | saver / balanced / performance / performance+ (see the felineOS panel below) |
 | Power | lock / log out / suspend / reboot / shut down |
 
-**Updates** (installed systems; the live USB doesn't update itself, the installer gets the newest packages): the pacman icon in the bar shows how many updates are waiting (checked hourly, right-click to check now). Click it to update everything (Arch and felineOS packages) in a terminal: type your password when asked. It first shows Arch Linux news since your last update, and stops to ask when a news item says an update needs manual intervention (`felineos-update news` prints them). From a terminal: `sudo pacman -Syu`. Afterwards it checks that every program can still start (`felineos-check-libs`) and tells you if Arch is halfway through an update (then update again a few hours later).
+**Updates** (installed systems; the live USB doesn't update itself, the installer gets the newest packages): the pacman icon in the bar shows how many updates are waiting (checked once an hour, and again soon after a check that failed, e.g. while offline; right-click to check now). Click it to update everything (Arch and felineOS packages) in a terminal: type your password when asked. It first shows Arch Linux news since your last update, and stops to ask when a news item says an update needs manual intervention (`felineos-update news` prints them). From a terminal: `sudo pacman -Syu`. Afterwards it checks that every program can still start (`felineos-check-libs`) and tells you if Arch is halfway through an update (then update again a few hours later).
 
 **Welcome window:** opens at the first login after installing: keyboard shortcuts, theme and wallpaper, gaming setup (Steam, Proton, launch options to copy, power mode), and how updates and Undo work. Open it again with "Welcome" in the app menu or Settings (`felineos-welcome`).
 
@@ -95,7 +95,7 @@ From a terminal: `felineos-powermode set performance-plus` (or `power-saver`, `b
 
 **Menus:** every felineOS menu (apps, Settings, Power, Wi-Fi...) is fuzzel, started through `felineos-menu`. If fuzzel can't start, you get a notification saying so instead of nothing happening.
 
-**Games:** fullscreen games get direct scanout (lower input lag) and VRR/FreeSync. If a fullscreen game flickers, add `hl.config({ render = { direct_scanout = 0 } })` to your `~/.config/hypr/hyprland.lua`.
+**Games:** fullscreen games get direct scanout (lower input lag), VRR/FreeSync and may tear for even lower latency (Steam games; a game's own vsync still works). A fullscreen window keeps the screen from dimming and locking, so playing with only a controller is fine. The kernel doesn't slow down games that use "split locks" (like SteamOS). If a fullscreen game flickers, add `hl.config({ render = { direct_scanout = 0 } })` to your `~/.config/hypr/hyprland.lua`.
 
 Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default to a dark theme (adw-gtk3-dark) with the theme's accent color.
 
@@ -110,6 +110,7 @@ Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default t
 | Super + B | Browser (Firefox) |
 | Super + I | Settings |
 | Super + V | Toggle floating |
+| Super + F | Fullscreen on / off |
 | Super + 1–0 | Switch workspace |
 | Super + Shift + 1–0 | Move window to workspace |
 | Print | Screenshot a region to clipboard |

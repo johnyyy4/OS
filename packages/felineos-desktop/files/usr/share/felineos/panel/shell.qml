@@ -44,7 +44,14 @@ ShellRoot {
         refreshUpdates()
     }
     function hide() { open = false; confirm = "" }
-    function refreshUpdates() { checking = true; updatesProc.running = true }
+    // fresh: check now (the refresh button); otherwise the last check, shared
+    // with the bar's update button, is used when it's recent (felineos-update list).
+    function refreshUpdates(fresh) {
+        if (updatesProc.running) return
+        checking = true
+        updatesProc.fresh = !!fresh
+        updatesProc.running = true
+    }
     function run(cmd) { hide(); Quickshell.execDetached(cmd) }
 
     IpcHandler {
@@ -76,7 +83,8 @@ ShellRoot {
     }
     Process {
         id: updatesProc
-        command: ["felineos-panel", "updates"]
+        property bool fresh: false
+        command: ["felineos-panel", "updates"].concat(fresh ? ["--fresh"] : [])
         stdout: SplitParser { onRead: line => { try { root.updates = JSON.parse(line) } catch (e) {} } }
         onExited: root.checking = false
     }
@@ -373,7 +381,7 @@ ShellRoot {
                             width: 46
                             icon: root.checking ? "󰔟" : "󰑐"
                             enabled: !root.checking && root.updates.state !== "live"
-                            onClicked: root.refreshUpdates()
+                            onClicked: root.refreshUpdates(true)
                         }
                     }
                 }

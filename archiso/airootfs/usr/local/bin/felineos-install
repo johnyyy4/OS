@@ -833,6 +833,10 @@ EOF
         "$MNT/etc/default/grub"
     # Hide firmware "BootNext" entries (DVD drive, EFI shell, ...) from the menu.
     echo 'GRUB_DISABLE_BOOTNEXT=true' >> "$MNT/etc/default/grub"
+    # The boot images already carry this CPU's microcode (mkinitcpio's microcode
+    # hook): GRUB doesn't need to load Intel's and AMD's microcode files (17 MB)
+    # on top of them at every start.
+    echo 'GRUB_EARLY_INITRD_LINUX_STOCK=""' >> "$MNT/etc/default/grub"
     if [[ $MODE == alongside ]]; then
         # Add Windows (and any other OS) to the menu; longer timeout to pick it.
         sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=5/' "$MNT/etc/default/grub"

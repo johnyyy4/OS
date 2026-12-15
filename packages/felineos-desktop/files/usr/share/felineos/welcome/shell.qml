@@ -43,6 +43,12 @@ ShellRoot {
         actProc.running = true
     }
     function launch(cmd) { Quickshell.execDetached(cmd) }
+    // A picture's path as a file:// URL: a "#", "?" or "%" in a file name
+    // would end or garble a plain "file://" + path.
+    function fileUrl(path) { return "file://" + path.split("/").map(encodeURIComponent).join("/") }
+    // Wallpaper thumbnails load once the Look page is opened, not at startup.
+    property bool lookSeen: false
+    onPageChanged: if (page === 1) lookSeen = true
 
     // ---- data -----------------------------------------------------------------
     Process {
@@ -198,6 +204,7 @@ ShellRoot {
                                 { k: ["Super", "I"], t: "Settings" },
                                 { k: ["Super", "Q"], t: "Close the window" },
                                 { k: ["Super", "V"], t: "Float / tile the window" },
+                                { k: ["Super", "F"], t: "Fullscreen on / off" },
                                 { k: ["Super", "1…0"], t: "Go to workspace 1 to 10" },
                                 { k: ["Super", "Shift", "1…0"], t: "Move the window there" },
                                 { k: ["Super", "Arrows"], t: "Focus the window next to it" },
@@ -271,6 +278,7 @@ ShellRoot {
                             name: "Pick a color"
                             icon: "󰴱"
                             current: (root.d.theme || "").indexOf("Custom #") === 0
+                            again: true   // another color, while one is in use
                             onPicked: root.apply("theme", ["felineos-theme"])
                         }
                     }
@@ -278,7 +286,7 @@ ShellRoot {
 
                     Item { width: 1; height: 4 }
                     Txt { text: "Wallpaper"; font.pixelSize: 17; font.bold: true }
-                    Sub { text: "felineOS wallpapers and the pictures in your Pictures folder (and Pictures/Wallpapers). Settings → Wallpaper does the same." }
+                    Sub { text: "felineOS wallpapers and the pictures in your Pictures folder (and Pictures/Wallpapers). More with \"Choose a file…\" or Settings → Wallpaper." }
                     Flow {
                         width: parent.width
                         spacing: 10
@@ -294,7 +302,7 @@ ShellRoot {
                                 border.color: current ? root.c.accent : root.c.muted
                                 Image {
                                     anchors.fill: parent; anchors.margins: 6
-                                    source: "file://" + wp.modelData
+                                    source: root.lookSeen ? root.fileUrl(wp.modelData) : ""
                                     sourceSize.width: 400
                                     fillMode: Image.PreserveAspectCrop
                                     asynchronous: true
@@ -522,6 +530,7 @@ ShellRoot {
         property string name
         property string icon: ""
         property bool current: false
+        property bool again: false     // can be picked while it's the current one
         property color bg: root.c.base
         property color fg: root.c.text
         property color a1: root.c.accent
@@ -557,6 +566,6 @@ ShellRoot {
             font.bold: tc.current
         }
         MouseArea { id: tcHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                    onClicked: if (!tc.current && root.busy === "") tc.picked() }
+                    onClicked: if ((!tc.current || tc.again) && root.busy === "") tc.picked() }
     }
 }

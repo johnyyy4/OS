@@ -100,6 +100,18 @@ grub_ignore_old() {  # grub_ignore_old ROOT
     echo 'GRUB_BTRFS_IGNORE_SNAPSHOT_TYPE=("N/A")  # felineos-rollback: hide @old-*' >>"$f"
 }
 
+# GRUB reads the snapshot menu from the restored system's /boot, which still has
+# the list from when that snapshot was taken: without the newer snapshots, like
+# "Before restoring" (the way back). Write today's list there. (Started from a
+# snapshot, / isn't btrfs and grub-btrfs does nothing: grub-btrfsd fixes the
+# list at the next snapshot.)
+grub_menu_for() {  # grub_menu_for ROOT
+    local script=/etc/grub.d/41_snapshots-btrfs
+    [[ -x $script && -d $1/boot/grub ]] || return 0
+    grub_ignore_old ""   # this system's settings make the list: hide @old-* there too
+    GRUB_BTRFS_GBTRFS_DIRNAME=$1/boot/grub "$script" >/dev/null 2>&1 || true
+}
+
 to() {
     local n=$1 booted old
     [[ $EUID -eq 0 ]] || die "needs root: pkexec felineos-rollback to $n"
@@ -131,6 +143,7 @@ to() {
     # One old system is kept (the one replaced just now); older ones go.
     delete_old "$old"
     grub_ignore_old "$TOP/@"
+    grub_menu_for "$TOP/@"
     echo "Restored snapshot $n. Restart the computer to use it. (The system you had is kept as $old.)"
 }
 
@@ -160,16 +173,25 @@ menu() {
         | felineos-menu --dmenu --index --minimal-lines --width 60 \
             --prompt "${entries[pick]#*  }: your files stay. Restore?  ") || exit 0
     [[ $pick == 0 || $pick == 1 ]] || exit 0
-    notify "Restoring…" "Type your password if asked."
-    if ! out=$(pkexec /usr/bin/felineos-rollback to "$n" 2>&1); then
+    # The result replaces this bubble (-r) instead of stacking under it.
+    local nid again=() rc=0
+    nid=$(notify-send -a "Restore" -p "Restoring…" "Type your password if asked." 2>/dev/null) || nid=""
+    [[ $nid =~ ^[0-9]+$ ]] && again=(-r "$nid")
+    out=$(pkexec /usr/bin/felineos-rollback to "$n" 2>&1) || rc=$?
+    if (( rc == 126 || rc == 127 )); then
+        # The password dialog was closed (pkexec's own "Not authorized ... This
+        # incident has been reported" would only alarm): just say so.
+        notify "${again[@]}" "Not restored" "Nothing was changed."
+        exit 0
+    elif (( rc != 0 )); then
         out=$(tail -n 1 <<<"$out")
-        notify -u critical "Not restored" "${out#felineos-rollback: }"
+        notify "${again[@]}" -u critical "Not restored" "${out#felineos-rollback: }"
         exit 1
     fi
     if [[ $pick == 1 ]]; then
         systemctl reboot
     else
-        notify "Restored" "Restart the computer to use the restored system."
+        notify "${again[@]}" "Restored" "Restart the computer to use the restored system."
     fi
 }
 

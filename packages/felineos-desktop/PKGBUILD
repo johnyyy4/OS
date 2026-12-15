@@ -2,7 +2,7 @@
 # felineOS Hyprland desktop: pulls in the desktop apps and installs the default
 # "Forest" theme as system-wide defaults in /etc/xdg (users override in ~/.config).
 pkgname=felineos-desktop
-pkgver=0.13.0
+pkgver=0.13.1
 pkgrel=1
 pkgdesc="felineOS Hyprland desktop: default configs, Forest theme and wallpapers"
 arch=('any')
@@ -15,6 +15,8 @@ depends=(
     quickshell
     waybar fuzzel mako libnotify kitty swaybg thunar gvfs pavucontrol
     wl-clipboard grim slurp brightnessctl playerctl
+    # xdg-open (links in the welcome window)
+    xdg-utils
     firefox
     # Wallpaper picker, colors from the wallpaper or a picked color
     matugen jq pciutils zenity hyprpicker xdg-user-dirs
