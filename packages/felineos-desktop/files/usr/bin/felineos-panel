@@ -26,7 +26,10 @@ shell_path() {
 start() {
     pkill -u "$(id -u)" -f "$PATTERN" 2>/dev/null || true
     FELINEOS_PANEL_COLORS=$(felineos-theme path island/colors.json)
-    export FELINEOS_PANEL_COLORS
+    # No Quickshell crash window (it asks to report the crash upstream) and no
+    # restart under another process name, which PATTERN can't find: if the panel
+    # crashes, the next click on the power button starts it again.
+    export FELINEOS_PANEL_COLORS QS_DISABLE_CRASH_HANDLER=1
     exec qs -p "$(shell_path)"
 }
 

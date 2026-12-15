@@ -7,12 +7,38 @@
 #
 #   felineos-island            start it (at login; restarts a running one)
 #   felineos-island --stop     stop it
-pkill -u "$(id -u)" -f '^qs -p [^ ]*/felineos/island/shell\.qml$' 2>/dev/null || true
+#
+# If the island crashes, it starts again by itself (not after 3 crashes within
+# a minute). Crashes are in `coredumpctl` and `journalctl -t felineos-island`.
+PATTERN='^qs -p [^ ]*/felineos/island/shell\.qml$'
+pkill -u "$(id -u)" -f "$PATTERN" 2>/dev/null || true
 [[ ${1:-} == --stop ]] && exit 0
 
 felineos-theme refresh 2>/dev/null || true    # after felineOS updates, see felineos-theme
 shell=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/island/shell.qml
 [[ -f $shell ]] || shell=/usr/share/felineos/island/shell.qml
 FELINEOS_ISLAND_COLORS=$(felineos-theme path island/colors.json)
-export FELINEOS_ISLAND_COLORS
-exec qs -p "$shell"
+# Quickshell's own crash handling would show a window asking to report the
+# crash upstream, and restart the island under another process name (so the
+# PATTERN above couldn't find it any more): this script restarts it instead.
+export FELINEOS_ISLAND_COLORS QS_DISABLE_CRASH_HANDLER=1
+
+crashes=()
+while :; do
+    qs -p "$shell"
+    rc=$?
+    # Only a crash (SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV) starts it
+    # again: SIGTERM (felineos-island again, --stop) or the desktop quitting
+    # (logout) is the end.
+    case $rc in 132|133|134|135|136|139) ;; *) exit "$rc" ;; esac
+    hyprctl -j monitors >/dev/null 2>&1 || exit "$rc"
+    crashes+=("$SECONDS")
+    if (( ${#crashes[@]} >= 3 && SECONDS - crashes[-3] < 60 )); then
+        logger -t felineos-island "the island crashed 3 times within a minute (exit $rc): not starting it again"
+        exit "$rc"
+    fi
+    logger -t felineos-island "the island crashed (exit $rc): starting it again"
+    sleep 1
+    # Started again meanwhile (felineos-island after a theme change): that one stays.
+    pgrep -u "$(id -u)" -f "$PATTERN" >/dev/null && exit 0
+done

@@ -74,6 +74,9 @@ It builds from a copy of the committed source, and keeps your PC out of the pack
 ### Theme files
 - `felineos-theme` fills the palette into the templates in `/usr/share/felineos/theme-templates`. The default (Forest) is generated into `/usr/share/felineos/config` when the package is built; your chosen theme goes to `~/.config/felineos/theme` and wins over it. `felineos-theme reset` goes back to Forest.
 
+### Quickshell windows
+The island, the panel and the welcome window are QML files run by Quickshell (`/usr/share/felineos/{island,panel,welcome}/shell.qml`); a running one's log: `qs log -p <that file>`. Their launchers turn Quickshell's crash window off (`QS_DISABLE_CRASH_HANDLER=1`): it asks users to report crashes to Quickshell, and it restarts the window under another process name, so our scripts couldn't find it any more. Crashes are in `coredumpctl`; `felineos-island` restarts the island itself, and the panel starts again at the next click.
+
 ## Layout
 - `archiso/`: the archiso profile, based on the official `releng` profile
   - `profiledef.sh`: ISO name, label, boot modes
