@@ -48,16 +48,23 @@ jobs:
                   packages/felineos-desktop/files/etc/skel/.config/hypr/hyprland.lua
 
       - name: QML and Python syntax
+        shell: bash
         run: |
           # qmllint's other warnings need Quickshell's types; syntax errors don't.
-          status=0
+          qmllint=/usr/lib/qt6/bin/qmllint
+          [[ -x $qmllint ]] || { echo "no $qmllint"; exit 1; }
+          status=0 qml=0 py=0
           for f in $(git ls-files '*.qml'); do
-            out=$(/usr/lib/qt6/bin/qmllint "$f" 2>&1 || true)
+            out=$("$qmllint" "$f" 2>&1 || true)
             if grep -q '\[syntax\]' <<<"$out"; then grep -A2 '\[syntax\]' <<<"$out"; status=1; fi
+            qml=$((qml + 1))
           done
           for f in $(git ls-files 'packages/*/files/usr/bin/*'); do
-            if head -n1 "$f" | grep -q python; then python -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$f" || status=1; fi
+            head -n1 "$f" | grep -q python || continue
+            python -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$f" || status=1
+            py=$((py + 1))
           done
+          echo "Checked $qml QML files and $py Python scripts."
           exit $status
 
       - name: Build packages
