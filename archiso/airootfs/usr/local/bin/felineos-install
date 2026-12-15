@@ -839,6 +839,9 @@ EOF
         echo 'GRUB_DISABLE_OS_PROBER=false' >> "$MNT/etc/default/grub"
     fi
     sed -i 's/^#\?GRUB_BTRFS_SUBMENUNAME=.*/GRUB_BTRFS_SUBMENUNAME="felineOS snapshots"/' "$MNT/etc/default/grub-btrfs/config"
+    # Old systems kept by felineos-rollback (@old-*) aren't snapper snapshots:
+    # grub-btrfs would list them as type "N/A".
+    echo 'GRUB_BTRFS_IGNORE_SNAPSHOT_TYPE=("N/A")  # felineos-rollback: hide @old-*' >> "$MNT/etc/default/grub-btrfs/config"
 
     # snapper: config for / without `snapper create-config` (it would make its own
     # .snapshots subvolume inside @; ours is @snapshots, mounted already).

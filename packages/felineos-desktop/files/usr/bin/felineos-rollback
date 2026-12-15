@@ -24,7 +24,7 @@ die() {
     [[ $EUID -eq 0 ]] || notify-send -a felineOS -u critical "Restore" "$*" 2>/dev/null || true
     exit 1
 }
-notify() { notify-send -a felineOS "Restore" "$@" 2>/dev/null || true; }
+notify() { notify-send -a "Restore" "$@" 2>/dev/null || true; }
 
 # The snapshot this system was started from (GRUB's snapshot menu), or "".
 booted_snapshot() {
@@ -91,6 +91,15 @@ delete_old() {  # delete_old [KEEP]
     done
 }
 
+# Keep GRUB's snapshot menu from listing the kept @old-* systems: they have no
+# snapper info, so grub-btrfs shows them as type "N/A" (every real snapshot here
+# is snapper's).
+grub_ignore_old() {  # grub_ignore_old ROOT
+    local f=$1/etc/default/grub-btrfs/config
+    [[ -f $f ]] && ! grep -q '^GRUB_BTRFS_IGNORE_SNAPSHOT_TYPE=' "$f" || return 0
+    echo 'GRUB_BTRFS_IGNORE_SNAPSHOT_TYPE=("N/A")  # felineos-rollback: hide @old-*' >>"$f"
+}
+
 to() {
     local n=$1 booted old
     [[ $EUID -eq 0 ]] || die "needs root: pkexec felineos-rollback to $n"
@@ -118,6 +127,7 @@ to() {
     fi
     # One old system is kept (the one replaced just now); older ones go.
     delete_old "$old"
+    grub_ignore_old "$TOP/@"
     echo "Restored snapshot $n. Restart the computer to use it. (The system you had is kept as $old.)"
 }
 
@@ -149,7 +159,8 @@ menu() {
     [[ $pick == 0 || $pick == 1 ]] || exit 0
     notify "Restoring…" "Type your password if asked."
     if ! out=$(pkexec /usr/bin/felineos-rollback to "$n" 2>&1); then
-        notify -u critical "Not restored" "$(tail -n 1 <<<"$out")"
+        out=$(tail -n 1 <<<"$out")
+        notify -u critical "Not restored" "${out#felineos-rollback: }"
         exit 1
     fi
     if [[ $pick == 1 ]]; then
