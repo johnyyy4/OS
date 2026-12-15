@@ -38,7 +38,7 @@ is_image() {
 draw() {
     [[ -n ${WAYLAND_DISPLAY:-} ]] || return 0
     local old
-    old=$(pgrep -x swaybg || true)
+    old=$(pgrep -x -u "$(id -u)" swaybg || true)
     setsid -f swaybg -m fill -i "$1" >/dev/null 2>&1
     if [[ -n $old ]]; then
         sleep 0.4

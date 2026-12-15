@@ -7,7 +7,7 @@
 #
 #   felineos-island            start it (at login; restarts a running one)
 #   felineos-island --stop     stop it
-pkill -f '^qs -p [^ ]*/felineos/island/shell\.qml$' 2>/dev/null || true
+pkill -u "$(id -u)" -f '^qs -p [^ ]*/felineos/island/shell\.qml$' 2>/dev/null || true
 [[ ${1:-} == --stop ]] && exit 0
 
 felineos-theme refresh 2>/dev/null || true    # after felineOS updates, see felineos-theme

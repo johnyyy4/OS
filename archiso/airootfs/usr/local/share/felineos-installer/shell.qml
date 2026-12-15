@@ -326,7 +326,7 @@ ShellRoot {
     readonly property var tips: [
         "Super+Space opens the app launcher, Super+I the settings.",
         "Click the power button in the bar for the felineOS panel: power mode, updates and more.",
-        "Before every update felineOS takes a snapshot. A bad update? Pick the snapshot in the boot menu.",
+        "Before every update felineOS takes a snapshot. A bad update? Click Undo in the felineOS panel.",
         "Settings → Colors can take the colors from your wallpaper.",
         "Steam, Proton, GameMode and MangoHud are installed and ready for games.",
         "Point at the island at the top of the screen to see CPU, GPU and temperatures."

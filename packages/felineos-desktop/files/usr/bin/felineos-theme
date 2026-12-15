@@ -105,21 +105,23 @@ current() {
 reload_apps() {
     [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] || return 0
     hyprctl reload >/dev/null 2>&1 || true
-    if pgrep -x waybar >/dev/null; then
-        pkill -x waybar || true
+    local me
+    me=$(id -u)   # only this user's programs (others may be logged in too)
+    if pgrep -x -u "$me" waybar >/dev/null; then
+        pkill -x -u "$me" waybar || true
         hyprctl dispatch 'hl.dsp.exec_cmd("felineos-waybar")' >/dev/null 2>&1 || true
     fi
-    if pgrep -x mako >/dev/null; then
-        pkill -x mako || true
+    if pgrep -x -u "$me" mako >/dev/null; then
+        pkill -x -u "$me" mako || true
         hyprctl dispatch 'hl.dsp.exec_cmd("felineos-mako")' >/dev/null 2>&1 || true
     fi
-    if pgrep -f '^qs -p [^ ]*/felineos/island/shell\.qml$' >/dev/null; then
+    if pgrep -u "$me" -f '^qs -p [^ ]*/felineos/island/shell\.qml$' >/dev/null; then
         hyprctl dispatch 'hl.dsp.exec_cmd("felineos-island")' >/dev/null 2>&1 || true
     fi
-    if pgrep -f '^qs -p [^ ]*/felineos/panel/shell\.qml$' >/dev/null; then
+    if pgrep -u "$me" -f '^qs -p [^ ]*/felineos/panel/shell\.qml$' >/dev/null; then
         hyprctl dispatch 'hl.dsp.exec_cmd("felineos-panel start")' >/dev/null 2>&1 || true
     fi
-    pkill -USR1 -x kitty 2>/dev/null || true    # kitty re-reads its config
+    pkill -USR1 -x -u "$me" kitty 2>/dev/null || true    # kitty re-reads its config
 }
 
 set_gtk_accent() {
@@ -277,7 +279,7 @@ cmd_refresh() {
     write_theme "$palette"
     # Hyprland read its colors at login, before this ran.
     if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then hyprctl reload >/dev/null 2>&1 || true; fi
-    pkill -USR1 -x kitty 2>/dev/null || true
+    pkill -USR1 -x -u "$(id -u)" kitty 2>/dev/null || true
     return 0
 }
 

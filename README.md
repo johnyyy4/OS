@@ -55,7 +55,7 @@ Install types:
 It picks the fastest mirrors for your country, then installs:
 
 - btrfs (zstd compression) with subvolumes `@`, `@home`, `@log`, `@pkg`, `@snapshots`
-- snapper snapshots before and after every pacman update (snap-pac), bootable from the GRUB menu ("felineOS snapshots")
+- snapper snapshots before and after every pacman update (snap-pac), bootable from the GRUB menu ("felineOS snapshots"); **Undo** in the felineOS panel (or Settings > Restore the system) puts the system back to one of them (your files stay)
 - linux-zen, with linux-lts as a fallback under "Advanced options"
 - GRUB for UEFI and BIOS, zram swap (tuned like Fedora/CachyOS: swappiness 180), greetd + tuigreet login, NetworkManager
 - pacman with 10 parallel downloads and colors; makepkg builds on all CPU cores
@@ -81,9 +81,9 @@ There is no desktop right-click menu (Hyprland has no desktop to click). Setting
 | Power mode | saver / balanced / performance / performance+ (see the felineOS panel below) |
 | Power | lock / log out / suspend / reboot / shut down |
 
-**Updates** (installed systems; the live USB doesn't update itself, the installer gets the newest packages): the pacman icon in the bar shows how many updates are waiting (checked hourly, right-click to check now). Click it to update everything (Arch and felineOS packages) in a terminal: type your password when asked. From a terminal: `sudo pacman -Syu`. Afterwards it checks that every program can still start (`felineos-check-libs`) and tells you if Arch is halfway through an update (then update again a few hours later).
+**Updates** (installed systems; the live USB doesn't update itself, the installer gets the newest packages): the pacman icon in the bar shows how many updates are waiting (checked hourly, right-click to check now). Click it to update everything (Arch and felineOS packages) in a terminal: type your password when asked. It first shows Arch Linux news since your last update, and stops to ask when a news item says an update needs manual intervention (`felineos-update news` prints them). From a terminal: `sudo pacman -Syu`. Afterwards it checks that every program can still start (`felineos-check-libs`) and tells you if Arch is halfway through an update (then update again a few hours later).
 
-**felineOS panel:** click the power button at the right end of the bar (right-click: the plain power menu). It slides out with this PC's info (system, kernel, CPU, GPU, uptime), **felineOS updates** (your felineOS packages, which have a new version, how many updates are waiting, and an Update button), the **power mode** in one click, quick access (apps, settings, wallpaper, colors, displays, Wi-Fi) and lock / suspend / log out / reboot / shut down (the last three ask for a second click). Escape or a click elsewhere closes it. Power modes:
+**felineOS panel:** click the power button at the right end of the bar (right-click: the plain power menu). It slides out with this PC's info (system, kernel, CPU, GPU, uptime), **felineOS updates** (your felineOS packages, which have a new version, how many updates are waiting, an Update button, and Undo: restore the system from before an update, then restart; your files stay), the **power mode** in one click, quick access (apps, settings, wallpaper, colors, displays, Wi-Fi) and lock / suspend / log out / reboot / shut down (the last three ask for a second click). Escape or a click elsewhere closes it. Power modes:
 - **Saver**: longer battery. **Balanced**: everyday use. **Performance**: full speed for games.
 - **Performance+**: full speed plus a light desktop with no blur, shadows, animations or rounded corners, for more FPS on weaker PCs. It stays on (also after a reboot) until you pick another mode.
 

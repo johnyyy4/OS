@@ -144,9 +144,8 @@ hl.config({
 
         resize_on_border = true,
 
-        -- Lets fullscreen games skip the compositor's vsync (lower input latency).
-        -- TODO: games also need a per-window "immediate" (tearing) rule to actually tear;
-        -- add one once we've confirmed the 0.57 Lua rule name.
+        -- Lets fullscreen games skip the compositor's vsync (lower input latency),
+        -- with the "immediate" window rules for games (WINDOWS AND WORKSPACES).
         -- https://wiki.hypr.land/configuring/extra/tearing/
         allow_tearing = true,
 
@@ -307,8 +306,8 @@ hl.bind(mainMod .. " + mouse:273", hl.dsp.window.resize(), { mouse = true })
 
 hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"), { locked = true, repeating = true })
 hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"),      { locked = true, repeating = true })
-hl.bind("XF86AudioMute",        hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),     { locked = true, repeating = true })
-hl.bind("XF86AudioMicMute",     hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"),   { locked = true, repeating = true })
+hl.bind("XF86AudioMute",        hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),     { locked = true })   -- no repeat: holding it would flip mute on and off
+hl.bind("XF86AudioMicMute",     hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"),   { locked = true })
 hl.bind("XF86MonBrightnessUp",  hl.dsp.exec_cmd("brightnessctl -e4 -n2 set 5%+"),                  { locked = true, repeating = true })
 hl.bind("XF86MonBrightnessDown",hl.dsp.exec_cmd("brightnessctl -e4 -n2 set 5%-"),                  { locked = true, repeating = true })
 hl.bind("XF86AudioNext",  hl.dsp.exec_cmd("playerctl next"),       { locked = true })
@@ -362,6 +361,21 @@ hl.window_rule({
     float  = true,
     center = true,
     size   = { "(monitor_w*0.6)", "(monitor_h*0.6)" },
+})
+
+-- Games may tear (allow_tearing above) for lower input latency, in fullscreen
+-- only: Steam games (class steam_app_N) and apps that say they're games. A game
+-- with its own vsync turned on doesn't tear. Don't want it? In your hyprland.lua:
+-- hl.config({ general = { allow_tearing = false } })
+hl.window_rule({
+    name  = "felineos-games-tearing",
+    match = { class = "^(steam_app_[0-9]+)$" },
+    immediate = true,
+})
+hl.window_rule({
+    name  = "felineos-games-tearing-content",
+    match = { content = "game" },
+    immediate = true,
 })
 
 hl.window_rule({

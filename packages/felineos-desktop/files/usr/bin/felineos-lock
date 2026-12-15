@@ -23,7 +23,7 @@ if [[ ${1:-} == --restart ]]; then
     echo "Now go back to the desktop (Ctrl+Alt+F1): a new lock screen comes up, type your password there."
     exit 0
 fi
-pidof hyprlock >/dev/null && exit 0
+pgrep -x -u "$(id -u)" hyprlock >/dev/null && exit 0   # (only ours: another user may be locked too)
 if [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hyprlock.conf ]]; then
     exec hyprlock "$@"
 fi
