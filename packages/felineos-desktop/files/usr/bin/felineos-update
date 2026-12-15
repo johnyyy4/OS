@@ -33,21 +33,24 @@ import email.utils, html, os, re, sys, time, urllib.request, xml.etree.ElementTr
 from datetime import datetime, timedelta, timezone
 
 def last_update():
-    try:  # our own stamp
-        return datetime.fromisoformat(open(sys.argv[1]).read().strip())
+    # The newest of: our own stamp, pacman's last full system upgrade (also
+    # counts updates done in a terminal), else 30 days ago.
+    found = [datetime.now(timezone.utc) - timedelta(days=30)]
+    try:
+        found.append(datetime.fromisoformat(open(sys.argv[1]).read().strip()).astimezone())
     except Exception:
         pass
-    try:  # pacman's log: the last full system upgrade
+    try:
         last = None
         with open("/var/log/pacman.log", errors="replace") as f:
             for line in f:
                 if "starting full system upgrade" in line:
                     last = line[1:line.index("]")]
         if last:
-            return datetime.strptime(last, "%Y-%m-%dT%H:%M:%S%z")
+            found.append(datetime.strptime(last, "%Y-%m-%dT%H:%M:%S%z"))
     except Exception:
         pass
-    return datetime.now(timezone.utc) - timedelta(days=30)
+    return max(found)
 
 since = last_update()
 try:
@@ -60,7 +63,10 @@ except Exception:
 manual = False
 shown = 0
 for item in root.iter("item"):
-    date = email.utils.parsedate_to_datetime(item.findtext("pubDate", ""))
+    try:
+        date = email.utils.parsedate_to_datetime(item.findtext("pubDate", "")).astimezone()
+    except Exception:
+        continue
     if date <= since:
         continue
     title = item.findtext("title", "").strip()
@@ -112,15 +118,14 @@ run() {
     echo "=^.^=  felineOS update"
     echo
     # Arch's news first: some updates need a step by hand.
-    local rc
-    news > /tmp/felineos-news.$$ 2>/dev/null; rc=$?
+    local rc text
+    text=$(news 2>/dev/null); rc=$?
     if (( rc == 10 || rc == 11 )); then
         echo "Arch Linux news since your last update:"
         echo
-        cat /tmp/felineos-news.$$
+        echo "$text"
         echo
     fi
-    rm -f /tmp/felineos-news.$$
     if (( rc == 11 )); then
         echo "One of these needs MANUAL INTERVENTION: open its link and read it before updating."
         echo "It says what to do (often: nothing, or one command before or after the update)."
