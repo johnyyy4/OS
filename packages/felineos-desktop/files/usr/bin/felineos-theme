@@ -14,6 +14,7 @@
 # Usage:
 #   felineos-theme                  pick a theme from a menu (Settings > Colors)
 #   felineos-theme list             list the themes
+#   felineos-theme list-json        the themes and their colors, as JSON (the welcome window)
 #   felineos-theme current          print the current theme's name
 #   felineos-theme set NAME|FILE    use a theme (a name from `list`, or a .palette file)
 #   felineos-theme from-wallpaper   make a theme from the wallpaper (follows it when it changes)
@@ -333,6 +334,14 @@ from_wallpaper() {
 case ${1:-menu} in
     menu)    cmd_menu ;;
     list)    for f in "$THEMES"/*.palette; do basename "$f" .palette; done ;;
+    list-json)
+        for f in "$THEMES"/*.palette; do
+            ( load_palette "$f" 2>/dev/null || exit 0
+              jq -cn --arg id "$(basename "$f" .palette)" --arg name "${P[name]}" --arg base "#${P[base]}" \
+                  --arg surface "#${P[surface]}" --arg text "#${P[text]}" --arg accent "#${P[accent]}" \
+                  --arg accent2 "#${P[accent2]}" \
+                  '{id: $id, name: $name, base: $base, surface: $surface, text: $text, accent: $accent, accent2: $accent2}' )
+        done | jq -cs . ;;
     current) current ;;
     set)     [[ $# -eq 2 ]] || die "usage: felineos-theme set NAME|FILE"; cmd_set "$2" ;;
     reset)   cmd_reset ;;

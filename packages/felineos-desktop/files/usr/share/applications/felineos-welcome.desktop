@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Welcome
+GenericName=felineOS Welcome
+Comment=Shortcuts, theme and wallpaper, gaming setup, updates and Undo
+Keywords=welcome;help;shortcuts;keys;tour;getting started;gaming;steam;proton;
+Icon=help-about
+Exec=felineos-welcome
+Terminal=false
+Categories=Settings;

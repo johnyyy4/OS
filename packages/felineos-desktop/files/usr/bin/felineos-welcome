@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# felineos-welcome: the felineOS welcome window: keyboard shortcuts, theme and
+# wallpaper, gaming setup, updates and Undo. It opens by itself at the first
+# login after installing; "Welcome" in the app menu and in Settings opens it again.
+#
+# Usage:
+#   felineos-welcome            open it (or bring it to the front)
+#   felineos-welcome --login    at login (Hyprland autostart): open it the first
+#                               time, later only if "Show at startup" is ticked
+#   felineos-welcome data       one line of JSON for the window
+#   felineos-welcome startup on|off   tick or untick "Show at startup"
+set -uo pipefail
+
+QML=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/welcome/shell.qml
+[[ -f $QML ]] || QML=/usr/share/felineos/welcome/shell.qml
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/felineos/welcome-seen
+STARTUP=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/welcome-at-startup
+PATTERN='^qs -p [^ ]*/felineos/welcome/shell\.qml$'
+
+data() {
+    local themes wallpapers steam=false live=false
+    themes=$(felineos-theme list-json 2>/dev/null) || themes='[]'
+    wallpapers=$(felineos-wallpaper list 2>/dev/null | jq -Rcs 'split("\n") | map(select(. != ""))') || wallpapers='[]'
+    [[ -x /usr/bin/steam ]] && steam=true
+    [[ -d /run/archiso ]] && live=true
+    jq -cn --argjson themes "$themes" --arg theme "$(felineos-theme current 2>/dev/null)" \
+        --argjson wallpapers "$wallpapers" --arg wallpaper "$(felineos-wallpaper path 2>/dev/null)" \
+        --arg colors "$(felineos-theme path island/colors.json 2>/dev/null)" \
+        --argjson steam "$steam" --argjson live "$live" --argjson startup "$([[ -f $STARTUP ]] && echo true || echo false)" \
+        '{themes: $themes, theme: $theme, wallpapers: $wallpapers, wallpaper: $wallpaper, colors: $colors,
+          steam: $steam, live: $live, startup: $startup}'
+}
+
+open() {
+    local me w=1060 h=700 mw="" mh=""
+    me=$(id -u)
+    if pgrep -u "$me" -f "$PATTERN" >/dev/null; then
+        hyprctl dispatch 'hl.dsp.focus({ window = "title:^felineOS welcome$" })' >/dev/null 2>&1 || true
+        return 0
+    fi
+    mkdir -p "${STATE%/*}" && : >"$STATE"
+    # Centered and floating; smaller on a small screen so the buttons stay on it.
+    read -r mw mh <<<"$(hyprctl monitors -j 2>/dev/null | jq -r '[.[] | select(.focused)][0]
+        | (if (.transform % 2) == 1 then [.height, .width] else [.width, .height] end) as $s
+        | "\(($s[0] / .scale) | floor) \(($s[1] / .scale) | floor)"' 2>/dev/null || true)"
+    if [[ ${mw:-} =~ ^[0-9]+$ && ${mh:-} =~ ^[0-9]+$ ]]; then
+        w=$(( mw - 40 < w ? mw - 40 : w ))
+        h=$(( mh - 90 < h ? mh - 90 : h ))
+    fi
+    hyprctl eval "hl.window_rule({ name = \"felineos-welcome\", match = { title = \"^felineOS welcome\$\" }, float = true, center = true, size = { $w, $h } })" >/dev/null 2>&1 || true
+    setsid -f qs -p "$QML" >/dev/null 2>&1 </dev/null
+}
+
+case ${1:-open} in
+    open)    open ;;
+    --login)
+        [[ -d /run/archiso ]] && exit 0      # the live USB has its installer to show
+        if [[ ! -f $STATE || -f $STARTUP ]]; then open; fi ;;
+    data)    data ;;
+    startup)
+        case ${2:-} in
+            on)  mkdir -p "${STARTUP%/*}" && : >"$STARTUP" ;;
+            off) rm -f "$STARTUP" ;;
+            *)   echo "usage: felineos-welcome startup on|off" >&2; exit 1 ;;
+        esac ;;
+    -h|--help|help) sed -n '2,/^set -uo/{/^set -uo/d;s/^# \{0,1\}//;p}' "$0" ;;
+    *)       echo "felineos-welcome: unknown command '$1' (see: felineos-welcome --help)" >&2; exit 1 ;;
+esac

@@ -111,6 +111,9 @@ hl.on("hyprland.start", function ()
     -- felineOS panel (power button in the bar), started hidden so it opens at once.
     hl.exec_cmd("felineos-panel start")
     hl.exec_cmd("systemctl --user start hyprpolkitagent")
+    -- Welcome window: at the first login after installing (later only if
+    -- "Show at startup" is ticked). Opened again from the app menu or Settings.
+    hl.exec_cmd("felineos-welcome --login")
     -- Idle: dim, lock, screen off, suspend (/usr/share/felineos/config/hypr/hypridle.conf).
     -- Not on the live USB: it would suspend in the middle of a long install.
     -- NOTE: use `test`, not `[ ... ]`: a leading "[...]" is Hyprland's exec-rules syntax.
