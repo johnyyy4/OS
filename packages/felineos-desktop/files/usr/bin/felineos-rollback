@@ -125,6 +125,9 @@ to() {
         mv "$TOP/$old" "$TOP/@"
         die "Snapshot $n can't be restored (no kernel or /etc/fstab in it). Nothing was changed."
     fi
+    # snap-pac takes its snapshots while pacman runs, so they hold pacman's lock:
+    # left there, the restored system would say "unable to lock database".
+    rm -f "$TOP/@/var/lib/pacman/db.lck"
     # One old system is kept (the one replaced just now); older ones go.
     delete_old "$old"
     grub_ignore_old "$TOP/@"
