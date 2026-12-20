@@ -6,3 +6,6 @@
 /repo/
 /build/
 *.pkg.tar.zst
+
+# Secrets (VM passwords etc.)
+*.pass

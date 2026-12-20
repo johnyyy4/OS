@@ -54,7 +54,7 @@ UI=text   # text: whiptail menus; gui: machine-readable lines for felineos-insta
 # Answers (filled by the text questions or by `run`).
 MODE="" DISK="" ESP="" disk_bytes=0 PART_BYTES=0
 KB=us KB_VARIANT="" KB2="" KEYMAP=us TZ_CHOICE="" HOSTNAME_="" USERNAME="" FULLNAME="" PASS1=""
-EXTRA_PKGS=() NO_GAMING=no
+EXTRA_PKGS=() NO_GAMING=no DISK_ID=""
 
 # --- helpers -------------------------------------------------------------------
 die() {
@@ -92,30 +92,58 @@ part_numbers() {
 # Install next to another OS failed after our partition was made: remove it
 # again, so the free space is back (and "Try again" finds it). Only ours: the
 # partition number this run added, still named felineOS, and not mounted.
-NEW_NUM="" NEW_OK=0 INSTALLED=0   # NEW_OK: Linux has loaded that very partition
+NEW_NUM="" NEW_OK=0 INSTALLED=0 PART_LEFT=0   # NEW_OK: Linux has loaded that very partition
 undo_partition() {
     [[ $INSTALLED == 0 && $MODE == alongside && -n $NEW_NUM ]] || return 0
+    # Runs from the EXIT trap, so no die here: if another drive now has DISK's
+    # name (or it can't be read), its partition NEW_NUM isn't ours to touch.
+    # PART_LEFT: our partition is still there; on_exit tells the user.
+    if ! same_disk; then
+        echo "WARNING: not removing partition $NEW_NUM: $DISK is no longer the disk that was picked" >>"$LOG"
+        NEW_NUM="" PART_LEFT=1
+        return 0
+    fi
     local dev name
     dev=$(part "$DISK" "$NEW_NUM")
-    name=$(sgdisk -i "$NEW_NUM" "$DISK" 2>/dev/null | sed -n "s/^Partition name: '\(.*\)'$/\1/p")
+    name=$(sgdisk -i "$NEW_NUM" "$DISK" 2>/dev/null | sed -n "s/^Partition name: '\(.*\)'$/\1/p" || true)
     if [[ $NEW_OK == 1 && -n $(findmnt -rno TARGET --source "$dev" 2>/dev/null || true) ]]; then
         echo "WARNING: not removing $dev: still mounted" >>"$LOG"
+        PART_LEFT=1
     elif [[ $name == felineOS ]]; then
         echo "==> Install failed: removing the new partition $NEW_NUM ($dev) again" >>"$LOG"
         if [[ $NEW_OK == 1 ]]; then wipefs -af "$dev" >>"$LOG" 2>&1 || true; fi
-        sgdisk -d "$NEW_NUM" "$DISK" >>"$LOG" 2>&1 || echo "WARNING: couldn't remove partition $NEW_NUM" >>"$LOG"
+        if ! sgdisk -d "$NEW_NUM" "$DISK" >>"$LOG" 2>&1; then
+            echo "WARNING: couldn't remove partition $NEW_NUM" >>"$LOG"
+            PART_LEFT=1
+        fi
         partprobe "$DISK" >>"$LOG" 2>&1 || true
         udevadm settle || true
     else
         echo "WARNING: not removing partition $NEW_NUM of $DISK (its name is '$name')" >>"$LOG"
+        PART_LEFT=1
     fi
     NEW_NUM=""
 }
 IN_INSTALL=0 OUT_PID=""
 on_exit() {
     if [[ $IN_INSTALL == 1 ]]; then cleanup; undo_partition; fi
+    # The error message said what failed; this says what's left on the disk.
+    # Not the partition number with DISK: DISK may be another drive by now.
+    if [[ $PART_LEFT == 1 ]]; then
+        local note="Note: the new felineOS partition on the disk you picked could not be removed automatically (see $LOG). Delete it with a partition tool before trying again."
+        if [[ $UI == gui ]]; then echo "$note" || true; else echo "$note" >&2 || true; fi
+    fi
     # Let the relay to the graphical installer pass on the last lines first.
     if [[ -n $OUT_PID ]]; then exec >&- 2>&-; wait "$OUT_PID" 2>/dev/null || true; fi
+}
+# A failing command (ERR trap). An unplugged or swapped drive makes almost any
+# step fail: say that instead of just the line number. Not after the install
+# is done (the user may have removed the disk by then).
+step_failed() {
+    if [[ $INSTALLED == 0 && -n $DISK_ID ]] && ! same_disk; then
+        if [[ $IN_INSTALL == 1 ]]; then same_disk_or_die "$HALFWAY"; else same_disk_or_die; fi
+    fi
+    die "A step failed (line $1)."
 }
 need_root() { [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"; }
 # One installation at a time (the graphical and the text installer, or a second
@@ -192,6 +220,36 @@ list_disks() {
         (( size > 0 )) || continue   # a card reader without a card
         echo "$name $size ${model:-}"
     done < <(lsblk -dpnbo NAME,SIZE,TYPE,MODEL)
+}
+
+# Which plugged-in disk is behind a name like /dev/sdb right now, from the
+# kernel's own values only (udev's model/serial strings differ from sysfs').
+# diskseq is unique per boot and changes every time a disk is plugged in (even
+# the same one again), but not when it's repartitioned. The GUI sends back the
+# id it showed, so a disk swapped after the probe is never erased by mistake.
+# Prints nothing if the disk can't be read; never fails (used in $(...) and in
+# the EXIT trap).
+disk_id() {
+    local seq size
+    seq=$(cat "/sys/class/block/${1#/dev/}/diskseq" 2>/dev/null || true)
+    size=$(cat "/sys/class/block/${1#/dev/}/size" 2>/dev/null || true)
+    if [[ $seq =~ ^[0-9]+$ && $size =~ ^[0-9]+$ ]]; then echo "seq=$seq size=$size"; fi
+    return 0
+}
+# Is DISK still the disk that was picked? A disk that can't be read never is.
+same_disk() {
+    local now
+    now=$(disk_id "$DISK")
+    [[ -n $now && $now == "$DISK_ID" ]]
+}
+
+# Stop if DISK isn't the disk that was picked (DISK_ID) any more. Called when the
+# answers are checked AND right before each write to the disk, since a USB drive
+# can be swapped while the installer is still checking packages.
+HALFWAY="The install stopped halfway, so felineOS isn't installed."
+same_disk_or_die() {
+    same_disk \
+        || die "$DISK isn't the disk you picked any more (was a drive unplugged or swapped?). ${1:-Nothing was changed.} Start the installer again to see the disks as they are now."
 }
 
 # Erasing DISK: sets ERASE_PROBLEM ("" = fine).
@@ -362,14 +420,16 @@ valid_variant() {  # valid_variant LAYOUT VARIANT ("" = the layout's default)
     awk -v l="$1:" -v v="$2" '/^! variant/{f=1;next} /^!/{f=0} f && $1 == v && $2 == l {ok=1} END {exit !ok}' "$XKB/rules/evdev.lst"
 }
 
+# (LC_ALL=C in these two: in a UTF-8 locale [a-z] also matches letters like 'ą'.)
 hostname_problem() {
+    local LC_ALL=C
     [[ $1 =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] \
         || echo "Invalid computer name '$1': use letters, digits and '-'."
     return 0
 }
 
 username_problem() {
-    local name=$1 uid gid
+    local LC_ALL=C name=$1 uid gid
     if [[ ! $name =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
         echo "'$name' isn't a valid user name. Use lowercase letters, digits, '-' and '_', starting with a letter."
         return 0
@@ -404,6 +464,10 @@ Include = /etc/pacman.d/felineos-mirrorlist
 EOF
 }
 
+# A pacman package name (not starting with '-' or '.', which pacman would
+# misread). LC_ALL=C: in a UTF-8 locale [a-z] also matches letters like 'ą'.
+valid_pkg_name() { local LC_ALL=C; [[ $1 =~ ^[a-z0-9@_+][a-z0-9@._+-]*$ ]]; }
+
 # Extra packages that don't exist in the repos (printed, space separated).
 # Uses its own copy of the package lists, so the live system isn't touched.
 missing_packages() {
@@ -412,7 +476,7 @@ missing_packages() {
     mkdir -p "$db"
     pacman --config "$PACCONF" --dbpath "$db" -Sy >>"$LOG" 2>&1 || return 2
     for p in "$@"; do
-        pacman --config "$PACCONF" --dbpath "$db" -Sp --print-format %n "$p" >/dev/null 2>&1 || missing+=("$p")
+        pacman --config "$PACCONF" --dbpath "$db" -Sp --print-format %n -- "$p" >/dev/null 2>&1 || missing+=("$p")
     done
     echo "${missing[*]}"
 }
@@ -434,19 +498,25 @@ text_questions() {
     fi
 
     local disks=() name size model
+    local -A ids=()
     find_live_disks
     while read -r name size model; do
         disks+=("$name" "$(numfmt --to=iec "$size")  $model")
+        ids[$name]=$(disk_id "$name")
     done < <(list_disks)
     (( ${#disks[@]} )) || die "No disk found to install to."
 
     if [[ $MODE == erase ]]; then
         DISK=$(ask --menu "Choose the disk to install felineOS on.\nEVERYTHING on it will be erased." 18 70 8 "${disks[@]}") || exit 0
+        DISK_ID=${ids[$DISK]}
+        same_disk_or_die
         check_erase "$DISK"
         [[ -z $ERASE_PROBLEM ]] || die "$ERASE_PROBLEM"
         disk_bytes=$(lsblk -dnbo SIZE "$DISK")
     else
         DISK=$(ask --menu "Choose the disk that has Windows (or your other OS) on it.\nNothing on it will be erased: felineOS goes into its free space." 18 74 8 "${disks[@]}") || exit 0
+        DISK_ID=${ids[$DISK]}
+        same_disk_or_die
         check_alongside "$DISK"
         [[ -z $ALONG_PROBLEM ]] || die "$ALONG_PROBLEM"
         disk_bytes=$FREE_BYTES
@@ -561,7 +631,7 @@ gui_answers() {
         [[ $line == END ]] && break
         key=${line%%=*}; val=${line#*=}
         case $key in
-            MODE|DISK|SIZE_GIB|KB|KB_VARIANT|KB2|TZ|HOSTNAME|USERNAME|FULLNAME|PASSWORD|EXTRA_PKGS|NO_GAMING) A[$key]=$val ;;
+            MODE|DISK|DISK_ID|SIZE_GIB|KB|KB_VARIANT|KB2|TZ|HOSTNAME|USERNAME|FULLNAME|PASSWORD|EXTRA_PKGS|NO_GAMING) A[$key]=$val ;;
         esac
     done
 
@@ -572,7 +642,11 @@ gui_answers() {
     find_live_disks
     local ok_disks
     ok_disks=$(list_disks | awk '{print $1}')
-    grep -qx -- "$DISK" <<<"$ok_disks" || die "'$DISK' isn't a disk felineOS can be installed on."
+    grep -Fqx -- "$DISK" <<<"$ok_disks" || die "'$DISK' isn't a disk felineOS can be installed on."
+    DISK_ID=${A[DISK_ID]:-}
+    # An older or broken window, not a swapped drive.
+    [[ -n $DISK_ID ]] || die "The installer window didn't send which disk was picked. Close the installer and start it again."
+    same_disk_or_die
     if [[ $MODE == erase ]]; then
         check_erase "$DISK"
         [[ -z $ERASE_PROBLEM ]] || die "$ERASE_PROBLEM"
@@ -616,7 +690,7 @@ gui_answers() {
     if (( ${#EXTRA_PKGS[@]} )); then
         local p missing rc=0
         for p in "${EXTRA_PKGS[@]}"; do
-            [[ $p =~ ^[a-z0-9@._+-]+$ ]] || die "'$p' isn't a valid package name."
+            valid_pkg_name "$p" || die "'$p' isn't a valid package name."
         done
         progress 1 "Checking the extra packages"
         missing=$(missing_packages "${EXTRA_PKGS[@]}") || rc=$?
@@ -632,6 +706,10 @@ install_system() {
     FULLNAME=$(printf '%s' "$FULLNAME" | tr -d '"$`\\:')  # goes into /etc/passwd and a script
 
     # --- 2. partitions ---
+    # The questions (text mode) or the package check (GUI) can take minutes: a
+    # drive swapped meanwhile must not even get its swap and mounts switched off.
+    # Checked before IN_INSTALL=1, so on_exit doesn't run cleanup for it either.
+    same_disk_or_die
     IN_INSTALL=1
     cleanup
     progress 2 "Preparing $DISK"
@@ -654,6 +732,7 @@ install_system() {
         # Anything still using the disk? Then stop before erasing: Linux would keep
         # using the old partitions and the new file systems would land in the
         # wrong places.
+        same_disk_or_die
         busy=$(lsblk -rnpo NAME,TYPE,MOUNTPOINT "$DISK" | awk '($2 != "disk" && $2 != "part") || $3 != ""')
         [[ -z $busy ]] || die "$DISK is still in use, so it can't be erased safely. Nothing was changed.\n\n$(lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS "$DISK")\n\nClose what's using it (or reboot the live USB) and try again."
         progress 4 "Erasing $DISK"
@@ -679,6 +758,7 @@ install_system() {
         mkfs.fat -F32 -n EFI "$ESP" >>"$LOG" 2>&1
     else
         progress 4 "Adding a felineOS partition in the free space of $DISK"
+        same_disk_or_die
         sgdisk -p "$DISK" >>"$LOG" 2>&1
         parts_before=$(part_numbers "$DISK")
         # Partition number 0 = first unused; start 0 = the start of the largest
@@ -779,6 +859,8 @@ EOF
         if pacstrap -K -C "$PACCONF" "$MNT" "${TARGET_PACKAGES[@]}" 2>&1 | pacstrap_progress; then
             break
         fi
+        # An unplugged or swapped drive fails pacstrap too: say that, not "internet".
+        same_disk_or_die "$HALFWAY"
         (( try < 3 )) || die "Downloading and installing the packages failed 3 times. Check the internet connection and try again."
         progress 12 "A download failed, trying again ($((try + 1)) of 3)"
         sleep 5
@@ -878,6 +960,12 @@ EOF
 
     # Everything that needs to run inside the new system.
     progress 90 "Setting up users, boot menu and firewall"
+    # BIOS: GRUB goes into the disk's boot area by name, so check it's still our
+    # disk right before, with nothing slow in between.
+    if [[ $BOOTMODE != uefi ]]; then
+        same_disk_or_die "The install stopped before the boot loader was written."
+        arch-chroot "$MNT" grub-install --target=i386-pc "$DISK" >>"$LOG" 2>&1 || die "Installing the boot loader failed."
+    fi
     arch-chroot "$MNT" /bin/bash -e >>"$LOG" 2>&1 <<EOF || die "Configuring the system failed."
 # Trust Arch's and our signing keys (the keyring packages' hooks may have run too early).
 pacman-key --populate archlinux felineos
@@ -892,8 +980,6 @@ if [[ $BOOTMODE == uefi ]]; then
     if [[ $MODE == erase ]]; then
         grub-install --target=x86_64-efi --efi-directory=/efi --removable
     fi
-else
-    grub-install --target=i386-pc "$DISK"
 fi
 # Our preset (felineos-desktop) enables NetworkManager + bluetooth, disables networkd/iwd.
 systemctl preset-all
@@ -991,10 +1077,10 @@ probe() {
                 | jq '[.blockdevices[0].children // [] | .[] | select(.type == "part")
                        | {name, size, fstype: (.fstype // ""), label: (.label // ""), type: (.parttypename // "")}]' \
                 || echo '[]')
-        info=$(jq -cn --arg name "$name" --argjson size "$size" --arg model "$model" \
+        info=$(jq -cn --arg name "$name" --arg id "$(disk_id "$name")" --argjson size "$size" --arg model "$model" \
             --arg ep "$ERASE_PROBLEM" --arg ap "$ALONG_PROBLEM" --arg esp "$ESP" \
             --argjson free "$FREE_BYTES" --argjson bitlocker "$BITLOCKER" --argjson parts "$parts" \
-            '{name: $name, size: $size, model: $model,
+            '{name: $name, id: $id, size: $size, model: $model,
               erase_problem: $ep, alongside_problem: $ap,
               esp: $esp, free: $free, bitlocker: ($bitlocker == 1), parts: $parts}')
         disks_json=$(jq -c --argjson d "$info" '. + [$d]' <<<"$disks_json")
@@ -1029,7 +1115,7 @@ case ${1:-text} in
         need_root "$@"
         LOG=/tmp/felineos-install-probe.log
         shift
-        for p in "$@"; do [[ $p =~ ^[a-z0-9@._+-]+$ ]] || { jq -cn --arg p "$p" '{ok: false, missing: [$p]}'; exit 0; }; done
+        for p in "$@"; do valid_pkg_name "$p" || { jq -cn --arg p "$p" '{ok: false, missing: [$p]}'; exit 0; }; done
         rc=0; missing=$(missing_packages "$@") || rc=$?
         if (( rc )); then jq -cn '{ok: false, error: "Couldn'"'"'t check (internet?)", missing: []}'
         else jq -cn --arg m "$missing" '{ok: ($m == ""), missing: ($m | split(" ") | map(select(. != "")))}'; fi ;;
@@ -1044,7 +1130,7 @@ case ${1:-text} in
         trap on_exit EXIT
         take_lock
         : >"$LOG"
-        trap 'die "A step failed (line $LINENO)."' ERR
+        trap 'step_failed $LINENO' ERR
         detect_bootmode
         gui_answers
         install_system
@@ -1058,7 +1144,7 @@ case ${1:-text} in
         take_lock
         : >"$LOG"
         # Any failing command: show where, instead of silently quitting.
-        trap 'die "A step failed (line $LINENO)."' ERR
+        trap 'step_failed $LINENO' ERR
         detect_bootmode
         text_questions
         install_system

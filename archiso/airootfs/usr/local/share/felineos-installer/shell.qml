@@ -53,6 +53,9 @@ ShellRoot {
     // answers
     property string mode: ""           // erase | alongside
     property string disk: ""
+    // The id of the disk the user actually clicked (from that probe). The backend
+    // refuses to touch DISK if it's another drive by now, even with the same name.
+    property string diskId: ""
     property int sizeGib: 0            // alongside, advanced: 0 = all free space
     property string kb: "us"
     property string kbVariant: ""
@@ -200,7 +203,7 @@ ShellRoot {
     }
     function answers() {
         const a = [
-            "MODE=" + mode, "DISK=" + disk, "KB=" + kb, "KB_VARIANT=" + kbVariant, "KB2=" + kb2,
+            "MODE=" + mode, "DISK=" + disk, "DISK_ID=" + diskId, "KB=" + kb, "KB_VARIANT=" + kbVariant, "KB2=" + kb2,
             "TZ=" + tz, "HOSTNAME=" + hostname, "USERNAME=" + username,
             "FULLNAME=" + fullname.replace(/\n/g, " "), "PASSWORD=" + password,
             "EXTRA_PKGS=" + (beginner ? "" : extraPkgs.trim()),
@@ -231,7 +234,7 @@ ShellRoot {
                     // Guess the keyboard from the location (only until the user picks one).
                     if (root.layouts.length) root.guessKeyboard()
                     // One disk: pick it.
-                    if (p.disks.length === 1 && !root.disk) root.disk = p.disks[0].name
+                    if (p.disks.length === 1 && !root.disk) { root.disk = p.disks[0].name; root.diskId = p.disks[0].id }
                 } catch (e) {}
             }
         }
@@ -635,7 +638,7 @@ ShellRoot {
                             selected: root.disk === modelData.name
                             onPicked: {
                                 if (root.disk !== modelData.name) root.mode = ""
-                                root.disk = modelData.name; root.alongConfirmed = false; root.sizeGib = 0
+                                root.disk = modelData.name; root.diskId = modelData.id; root.alongConfirmed = false; root.sizeGib = 0
                             }
                         }
                     }

@@ -27,9 +27,12 @@ The graphical installer (`archiso/airootfs/usr/local/share/felineos-installer/sh
 
 ```sh
 sudo felineos-install probe | jq .          # what the installer sees: disks, boot mode, guesses
-printf '%s\n' MODE=erase DISK=/dev/vdb KB=pl TZ=Europe/Warsaw HOSTNAME=test \
+id=$(sudo felineos-install probe | jq -r '.disks[] | select(.name == "/dev/vdb") | .id')
+printf '%s\n' MODE=erase DISK=/dev/vdb "DISK_ID=$id" KB=pl TZ=Europe/Warsaw HOSTNAME=test \
     USERNAME=tester PASSWORD=test123 END | sudo felineos-install run
 ```
+
+`DISK_ID` must be the `id` the probe gave for that disk: if the disk was swapped since the probe, `run` stops before touching anything.
 
 Other answers: `MODE=alongside`, `SIZE_GIB=40` (alongside only), `KB_VARIANT`, `KB2` (second layout), `FULLNAME`, `EXTRA_PKGS="obs-studio htop"`, `NO_GAMING=yes`. It prints `@@PROGRESS`, `@@ERROR` or `@@DONE` lines and logs to `/tmp/felineos-install.log`. Installed systems get `felineos-desktop` from the online repo, so publish desktop changes before testing them this way.
 
