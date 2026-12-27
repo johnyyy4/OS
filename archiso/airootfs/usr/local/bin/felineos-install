@@ -773,6 +773,7 @@ install_system() {
     # never written to. (Open first, then check, else there'd be a gap again. Once the new
     # system is mounted, the mounts do the same.)
     local hold
+    # shellcheck disable=SC2034  # (it only has to stay open)
     exec {hold}<"$DISK" || die "Couldn't open $DISK. Nothing was changed. Start the installer again to see the disks as they are now."
     same_disk_or_die
     IN_INSTALL=1

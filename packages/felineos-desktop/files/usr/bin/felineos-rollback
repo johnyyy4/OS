@@ -228,6 +228,7 @@ pacman_runs() {
 # now they have a name that it doesn't know. Only what a restore names like that
 # counts: anything else (a folder of yours, a link) isn't ours to touch. Fails if one
 # of them can't be read: that doesn't mean that there's none.
+# shellcheck disable=SC2178,SC2179,SC2128  # (another function has a list with this name)
 old_systems() {
     local d inode names=''
     for d in "$TOP"/@{old,kept}-*; do
@@ -368,6 +369,7 @@ what_stays() {  # what_stays NAME /PATH...
 empty() {  # empty FOLDER
     local in
     shopt -s nullglob dotglob
+    # shellcheck disable=SC2190  # (another function has a table with this name)
     in=("$1"/*)
     shopt -u nullglob dotglob
     (( ! ${#in[@]} ))
