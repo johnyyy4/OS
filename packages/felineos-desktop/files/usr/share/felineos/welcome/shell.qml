@@ -32,13 +32,22 @@ ShellRoot {
     property var d: ({ themes: [], wallpapers: [], theme: "", wallpaper: "", steam: false, startup: false })
     property var power: ({ available: false, current: "", modes: [] })
     property string busy: ""       // what's being applied ("theme", "wallpaper", "power")
+    property string failed: ""     // what couldn't be applied (the same words)
     property string copied: ""     // the launch option just copied
 
-    function refresh() { dataProc.running = true; powerProc.running = true }
+    function refresh() { dataProc.running = true; refreshPower() }
+    // Asked again while it's being read (a mode was just set): once more after it.
+    function refreshPower() {
+        if (powerProc.running) { powerProc.again = true; return }
+        powerProc.answered = false
+        powerProc.running = true
+    }
     // Run a felineOS command, then read everything again.
     function apply(what, cmd) {
         if (actProc.running) return
         busy = what
+        failed = ""
+        actProc.ok = false
         actProc.command = cmd
         actProc.running = true
     }
@@ -48,7 +57,7 @@ ShellRoot {
     function fileUrl(path) { return "file://" + path.split("/").map(encodeURIComponent).join("/") }
     // Wallpaper thumbnails load once the Look page is opened, not at startup.
     property bool lookSeen: false
-    onPageChanged: if (page === 1) lookSeen = true
+    onPageChanged: { flick.contentY = 0; if (page === 1) lookSeen = true }
 
     // ---- data -----------------------------------------------------------------
     Process {
@@ -59,13 +68,39 @@ ShellRoot {
     }
     Process {
         id: powerProc
+        property bool again: false
+        property bool answered: false
         running: true
         command: ["felineos-powermode", "status"]
-        stdout: SplitParser { onRead: line => { try { root.power = JSON.parse(line) } catch (e) {} } }
+        stdout: SplitParser { onRead: line => { try { root.power = JSON.parse(line); powerProc.answered = true } catch (e) {} } }
+        onRunningChanged: {
+            if (running) return
+            if (again) { again = false; Qt.callLater(root.refreshPower) }
+            else if (!answered) root.power = { available: false, failed: true, current: "", modes: [] }
+        }
     }
     Process {
         id: actProc
-        onExited: { root.busy = ""; root.refresh() }
+        property bool ok: false
+        onExited: code => ok = code === 0
+        // (not onExited: that never comes when the command can't start at all)
+        onRunningChanged: {
+            if (running) return
+            if (!ok) root.failed = root.busy
+            root.busy = ""
+            root.refresh()
+        }
+    }
+    // Its own process: the switch works while a theme is being applied too.
+    Process {
+        id: startupProc
+        property bool ok: false
+        onExited: code => ok = code === 0
+        onRunningChanged: {
+            if (running) return
+            root.failed = ok ? (root.failed === "startup" ? "" : root.failed) : "startup"
+            if (!ok) dataProc.running = true   // the switch back to what it really is
+        }
     }
     FileView {
         path: root.d.colors || ""
@@ -152,14 +187,18 @@ ShellRoot {
                         MouseArea {
                             anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                             onClicked: {
+                                if (startupProc.running) return
                                 const on = !root.d.startup
                                 root.d = Object.assign({}, root.d, { startup: on })
-                                root.launch(["felineos-welcome", "startup", on ? "on" : "off"])
+                                startupProc.ok = false
+                                startupProc.command = ["felineos-welcome", "startup", on ? "on" : "off"]
+                                startupProc.running = true
                             }
                         }
                     }
                     Txt { text: "Show at startup"; color: root.c.subtext; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
                 }
+                Failed { width: 200; what: "startup"; text: "Couldn't change \"Show at startup\"." }
                 Label { width: 200; wrapMode: Text.Wrap; text: "Open this again any time: \"Welcome\" in the app menu (Super+Space) or in Settings." }
                 Btn { width: 200; icon: "󰄬"; label: "Let's go"; strong: true; onClicked: Qt.quit() }
             }
@@ -175,7 +214,8 @@ ShellRoot {
             clip: true
             contentHeight: pageCol.implicitHeight + 20
             boundsBehavior: Flickable.StopAtBounds
-            onContentHeightChanged: if (contentY > Math.max(0, contentHeight - height)) contentY = 0
+            // (not back to the top: an error line that goes away makes the page shorter)
+            onContentHeightChanged: contentY = Math.min(contentY, Math.max(0, contentHeight - height))
 
             Column {
                 id: pageCol
@@ -209,9 +249,10 @@ ShellRoot {
                                 { k: ["Super", "Shift", "1…0"], t: "Move the window there" },
                                 { k: ["Super", "Arrows"], t: "Focus the window next to it" },
                                 { k: ["Super", "Drag"], t: "Move (right button: resize)" },
-                                { k: ["Super", "J"], t: "Split the other way" },
                                 { k: ["Super", "S"], t: "Scratchpad (hidden workspace)" },
-                                { k: ["Print"], t: "Screenshot of an area (copied)" },
+                                { k: ["Print"], t: "Screenshot of an area" },
+                                { k: ["Shift", "Print"], t: "Screenshot of the whole screen" },
+                                { k: ["Super", "Shift", "Print"], t: "Screenshot of a window" },
                                 { k: ["Super", "L"], t: "Lock the screen" },
                                 { k: ["Super", "Shift", "E"], t: "Power menu" },
                                 { k: ["Alt", "Shift"], t: "Next keyboard layout" }
@@ -245,7 +286,7 @@ ShellRoot {
                             }
                         }
                     }
-                    Sub { text: "Three fingers left/right on a touchpad switch workspaces. Point at the island at the top of the screen for CPU, GPU, RAM and temperatures." }
+                    Sub { text: "Screenshots are saved in Pictures/Screenshots and copied, ready to paste: click the notification to open one. Super+J splits tiled windows the other way. Three fingers left/right on a touchpad switch workspaces. Point at the island at the top of the screen for CPU, GPU, RAM and temperatures." }
                 }
 
                 // ---- 1: look ----
@@ -283,6 +324,7 @@ ShellRoot {
                         }
                     }
                     Label { visible: root.busy === "theme"; text: "󰔟  Applying…" }
+                    Failed { what: "theme"; text: "Couldn't change the colors. Try again, or pick another theme." }
 
                     Item { width: 1; height: 4 }
                     Txt { text: "Wallpaper"; font.pixelSize: 17; font.bold: true }
@@ -336,6 +378,7 @@ ShellRoot {
                         }
                     }
                     Label { visible: root.busy === "wallpaper"; text: "󰔟  Applying…" }
+                    Failed { what: "wallpaper"; text: "Couldn't change the wallpaper. Try again, or pick another picture (PNG, JPEG or WebP)." }
                 }
 
                 // ---- 2: gaming ----
@@ -410,7 +453,7 @@ ShellRoot {
                             width: parent.width
                             spacing: 10
                             Txt { text: "󰓅  4. Power mode for games"; font.pixelSize: 15; font.bold: true }
-                            Sub { text: "Performance+ runs the PC at full speed and turns off blur, shadows and animations for a few more FPS. Back to Balanced for everyday use. Also in the panel (power button, top right)." }
+                            Sub { text: "Performance+ runs the PC at full speed and turns off blur, shadows and animations for a few more FPS. Back to Balanced for everyday use. Also in the panel (power button, top right), where \"Auto\" switches to Performance by itself while a game runs (Proton games and some native Linux games)." }
                             Row {
                                 spacing: 8
                                 visible: root.power.available
@@ -423,11 +466,18 @@ ShellRoot {
                                         label: names[modelData] || modelData
                                         strong: root.power.current === modelData
                                         enabled: root.busy === ""
-                                        onClicked: if (!strong) root.apply("power", ["felineos-powermode", "set", modelData])
+                                        // (the active mode too: picked by hand, it stays
+                                        // after a game that auto switched it for)
+                                        onClicked: root.apply("power", ["felineos-powermode", "set", modelData])
                                     }
                                 }
                             }
-                            Label { visible: !root.power.available; text: "Power modes aren't available (power-profiles-daemon isn't running)." }
+                            Label {
+                                visible: !root.power.available
+                                text: root.power.failed ? "Couldn't read the power mode."
+                                                        : "Power modes aren't available (power-profiles-daemon isn't running)."
+                            }
+                            Failed { what: "power"; text: "Couldn't change the power mode." }
                         }
                     }
                 }
@@ -483,6 +533,14 @@ ShellRoot {
     component Title: Txt { font.pixelSize: 26; font.bold: true }
     component Sub: Txt { width: parent ? parent.width : 400; wrapMode: Text.Wrap; color: root.c.subtext; font.pixelSize: 13 }
     component Label: Txt { color: root.c.subtext; font.pixelSize: 12 }
+    // An error line, shown when `what` couldn't be applied (until the next try).
+    component Failed: Label {
+        property string what
+        visible: root.failed === what
+        width: parent ? parent.width : 400
+        wrapMode: Text.Wrap
+        color: root.c.urgent
+    }
 
     component Card: Rectangle {
         id: card

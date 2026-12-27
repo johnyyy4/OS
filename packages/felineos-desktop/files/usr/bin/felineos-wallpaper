@@ -21,11 +21,31 @@ DEFAULT=/usr/share/backgrounds/felineos/black-cat.png
 SYSTEM_DIR=/usr/share/backgrounds/felineos
 LINK=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/wallpaper
 
-die() { echo "felineos-wallpaper: $*" >&2; exit 1; }
+# $* without control characters: a file name (or a shared palette) could hold
+# escape sequences for the terminal. (C2 80-9F: the same ones in UTF-8.)
+printable() {
+    local LC_ALL=C s=$*
+    s=${s//$'\xc2'[$'\x80'-$'\x9f']/?}
+    printf '%s\n' "${s//[[:cntrl:]]/?}"
+}
+# The message as a notification, if there's no terminal to show it. (Not stdin:
+# that's the login's tty for everything Hyprland starts.)
+notify() {
+    if [[ -t 2 ]] || ! command -v notify-send >/dev/null; then return 0; fi
+    local msg
+    msg=$(printable "$@")
+    msg=${msg//&/"&amp;"}; msg=${msg//</"&lt;"}    # (notifications can hold markup)
+    timeout 5 notify-send -a felineOS -- "Wallpaper" "${msg^}" </dev/null >/dev/null 2>&1 || true
+}
+die() { echo "felineos-wallpaper: $(printable "$@")" >&2; notify "$@"; exit 1; }
+
+# A name with a line break or another control character would garble the list of
+# pictures and what reads the path (the lock screen's config, once).
+odd_name() { local LC_ALL=C; [[ $1 == *[[:cntrl:]]* ]]; }
 
 current() {
     local f
-    f=$(readlink -f -- "$LINK" 2>/dev/null) && [[ -f $f && -r $f ]] && { echo "$f"; return; }
+    f=$(readlink -f -- "$LINK" 2>/dev/null) && [[ -f $f && -r $f ]] && ! odd_name "$f" && { echo "$f"; return; }
     echo "$DEFAULT"
 }
 
@@ -35,38 +55,49 @@ is_image() {
     [[ $lower =~ \.(png|jpe?g|webp)$ ]]
 }
 
-# Start swaybg on the new picture first, then stop the old one: no black flash.
+# One at a time: two changes at once would leave two swaybg running.
+draw_lock() {
+    if [[ -n ${XDG_RUNTIME_DIR:-} ]] && { exec 8>"$XDG_RUNTIME_DIR/felineos-wallpaper.lock"; } 2>/dev/null; then
+        flock -w 5 8 || true
+    fi
+}
+
+# Draw the wallpaper in use. Start swaybg on the new picture first, then stop the
+# old one: no black flash.
 draw() {
     [[ -n ${WAYLAND_DISPLAY:-} ]] || return 0
     local old
+    draw_lock
     old=$(pgrep -x -u "$(id -u)" swaybg || true)
-    setsid -f swaybg -m fill -i "$1" >/dev/null 2>&1
+    setsid -f swaybg -m fill -i "$(current)" >/dev/null 2>&1 8>&-
     if [[ -n $old ]]; then
         sleep 0.4
         kill $old 2>/dev/null || true
     fi
+    { exec 8>&-; } 2>/dev/null
 }
 
 # Colors follow the wallpaper when that is the chosen theme.
 follow_colors() {
     [[ $(felineos-theme current 2>/dev/null) == Wallpaper ]] || return 0
-    felineos-theme from-wallpaper >/dev/null || notify-send -a felineOS "Colors" "Couldn't take colors from this wallpaper." || true
+    felineos-theme from-wallpaper --follow >/dev/null || true    # (it says what went wrong)
 }
 
 cmd_set() {
     local img
     img=$(realpath -e -- "$1" 2>/dev/null) || die "no such file: $1"
+    ! odd_name "$img" || die "$1: the file name has a line break or another control character in it: rename it first"
     is_image "$img" || die "$1: not a PNG, JPEG or WebP picture"
-    mkdir -p "$(dirname "$LINK")"
-    ln -sfn -- "$img" "$LINK"
-    draw "$img"
+    { mkdir -p "$(dirname "$LINK")" && ln -sfn -- "$img" "$LINK"; } ||
+        die "couldn't save the choice in $(dirname "$LINK") (disk full, or no permission?)"
+    draw
     follow_colors
     echo "Wallpaper: $img"
 }
 
 cmd_reset() {
     rm -f -- "$LINK"
-    draw "$DEFAULT"
+    draw
     follow_colors
     echo "Wallpaper: $DEFAULT (default)"
 }
@@ -78,10 +109,10 @@ menu_files() {
     pics=$(xdg-user-dir PICTURES 2>/dev/null || echo "$HOME/Pictures")
     # (|| true: a folder that doesn't exist, or no pictures, isn't an error)
     {
-        find "$SYSTEM_DIR" -maxdepth 1 -type f 2>/dev/null | sort
-        find "$pics/Wallpapers" -maxdepth 2 -type f 2>/dev/null | sort
-        find "$pics" -maxdepth 1 -type f 2>/dev/null | sort
-    } | grep -iE '\.(png|jpe?g|webp)$' | head -n 200 || true
+        find "$SYSTEM_DIR" -maxdepth 1 -type f ! -path $'*\n*' 2>/dev/null | sort
+        find "$pics/Wallpapers" -maxdepth 2 -type f ! -path $'*\n*' 2>/dev/null | sort
+        find "$pics" -maxdepth 1 -type f ! -path $'*\n*' 2>/dev/null | sort
+    } | grep -v '[[:cntrl:]]' | grep -iE '\.(png|jpe?g|webp)$' | head -n 200 || true
 }
 
 choose_file() {
@@ -109,12 +140,8 @@ cmd_menu() {
     [[ -n $pick ]] || exit 0
     if [[ $pick == "$DEFAULT" ]]; then
         cmd_reset
-    elif is_image "$(realpath -e -- "$pick" 2>/dev/null)"; then
-        cmd_set "$pick"
     else
-        # Checked here: cmd_set's error would end the script before any message.
-        notify-send -a felineOS "Wallpaper" "${pick##*/} isn't a PNG, JPEG or WebP picture." || true
-        exit 1
+        cmd_set "$pick"
     fi
 
     # Offer to match the colors (unless they already follow the wallpaper).
@@ -131,7 +158,7 @@ case ${1:-menu} in
     reset) cmd_reset ;;
     path)  current ;;
     list)  menu_files ;;
-    start) exec swaybg -m fill -i "$(current)" ;;
+    start) draw_lock; exec swaybg -m fill -i "$(current)" 8>&- ;;
     -h|--help|help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" ;;
     *)     die "unknown command '$1' (see: felineos-wallpaper --help)" ;;
 esac

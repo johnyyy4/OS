@@ -1,0 +1,15 @@
+# felineOS: only snapper's snapshots of the system get into GRUB's snapshot menu, not
+# those that users make for themselves (felineos-rollback says why). The part of
+# grub-btrfs's settings that sees to it is written on a new install, on one from
+# before 0.14, and again if one of the two packages changes.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/bin/felineos-rollback
+Target = etc/default/grub-btrfs/config
+
+[Action]
+Description = Keeping other snapshots out of GRUB's menu...
+When = PostTransaction
+Exec = /usr/bin/felineos-rollback snapshot-menu

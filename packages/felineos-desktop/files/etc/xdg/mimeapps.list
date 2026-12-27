@@ -1,0 +1,8 @@
+# felineOS default apps for everyone (felineos-desktop).
+# Your own choices in ~/.config/mimeapps.list win over these (Thunar's
+# "Open With", xdg-mime default ...).
+#
+# Folders open in Thunar: without this, kitty (which also says it opens
+# folders) could get them, e.g. "Show in folder" after a screenshot.
+[Default Applications]
+inode/directory=thunar.desktop

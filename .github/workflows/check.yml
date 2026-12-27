@@ -59,7 +59,7 @@ jobs:
             if grep -q '\[syntax\]' <<<"$out"; then grep -A2 '\[syntax\]' <<<"$out"; status=1; fi
             qml=$((qml + 1))
           done
-          for f in $(git ls-files 'packages/*/files/usr/bin/*'); do
+          for f in $(git ls-files 'packages/*/files/usr/bin/*' 'packages/*/files/usr/lib/felineos/*.py'); do
             head -n1 "$f" | grep -q python || continue
             python -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$f" || status=1
             py=$((py + 1))

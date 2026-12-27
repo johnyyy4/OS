@@ -12,6 +12,9 @@ padding=12
 margin=12
 default-timeout=5000
 
+# These stay until they're closed, so all of it has to be readable: the longest of
+# felineOS's own needs 301. (Without this it's 100, and the 4th line is cut off.)
 [urgency=critical]
 border-color=#{{urgent}}
 default-timeout=0
+height=320

@@ -98,6 +98,7 @@ ShellRoot {
     }
     // What's on a disk, in a word or two (for the disk buttons).
     function diskContents(d) {
+        if (d.unread) return "can't be read"
         if (!d.parts.length) return "empty"
         const has = t => d.parts.some(p => p.fstype === t)
         if (has("ntfs") || has("BitLocker")) return "Windows"
@@ -643,6 +644,11 @@ ShellRoot {
                         }
                     }
                 }
+                Txt {
+                    visible: text !== "" && root.mode === ""   // (after that the space is needed)
+                    width: parent.width; wrapMode: Text.Wrap; color: root.c.subtext; font.pixelSize: 11
+                    text: root.pc && root.pc.left_out ? root.pc.left_out : ""
+                }
                 Row {
                     width: parent.width
                     spacing: 14
@@ -880,7 +886,30 @@ ShellRoot {
             }
 
             // 6: Install -----------------------------------------------------------
+            // How much there is to say depends on what happened, and the window can be
+            // small: this page scrolls. (It has no buttons below, so their room is free.)
+            Flickable {
+                id: page
+                visible: root.step === 6
+                width: parent.width
+                height: parent.height + 66
+                contentHeight: pageColumn.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+                clip: true
+            }
+            Rectangle {
+                visible: page.visible && !page.atYEnd
+                anchors.bottom: page.bottom
+                width: page.width; height: 30
+                z: 1
+                color: root.c.base
+                Txt { anchors.centerIn: parent; text: "󰅀  More below"; color: root.c.accent; font.pixelSize: 12 }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: page.contentY = Math.min(page.contentHeight - page.height, page.contentY + page.height - 60) }
+            }
             Column {
+                id: pageColumn
+                parent: page.contentItem
                 visible: root.step === 6
                 width: parent.width
                 spacing: 14
@@ -933,6 +962,16 @@ ShellRoot {
                         visible: !!(root.done && root.done.broken_libs && root.done.broken_libs.length)
                         Txt { width: parent.width; wrapMode: Text.Wrap; font.pixelSize: 12; color: root.c.accent2
                               text: "Good to know: Arch Linux is in the middle of an update, and a few programs can't start yet. This fixes itself: in a few hours, click the update button in the bar." }
+                    }
+                    // What didn't work, although felineOS is installed.
+                    Repeater {
+                        model: root.done && root.done.notes ? root.done.notes : []
+                        Card {
+                            id: noteCard
+                            required property string modelData
+                            width: parent.width
+                            Txt { width: parent.width; wrapMode: Text.Wrap; font.pixelSize: 12; color: root.c.accent2; text: noteCard.modelData }
+                        }
                     }
                     Btn { icon: "󰜉"; label: "Restart now"; strong: true; onClicked: root.launch(["sudo", "-n", "systemctl", "reboot"]) }
                 }

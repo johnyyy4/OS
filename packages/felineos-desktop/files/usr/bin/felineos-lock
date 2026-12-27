@@ -3,12 +3,65 @@
 # if the user has one, otherwise the felineOS lock screen in the current theme.
 # Used by Super+L, the power menu and hypridle (lock_cmd).
 #
+# It must end with a locked screen whatever is wrong with the config, the theme
+# or the disk: if hyprlock ends without having locked, or crashes while locked,
+# it's started again with a plainer config. (journalctl -t felineos-lock)
+#
 # felineos-lock --restart: if the lock screen hangs, switch to a text console
 # (Ctrl+Alt+F2), log in and run this: it replaces the stuck lock screen with a
-# new one (still locked; Hyprland's allow_session_lock_restore permits it). Then
-# Ctrl+Alt+F1 and type your password.
+# new, plain one (still locked). Then Ctrl+Alt+F1 and type your password.
+#
+# felineos-lock --plain: only the plainest lock screen, because the usual one may
+# be what hangs or made Hyprland crash (--restart, felineos-idle after-crash).
+shopt -s extglob
+me=$(id -u)
+
+# Everything here is about one Hyprland, ours: the same user can have a second
+# one, on another console, with a lock screen of its own.
+# All that are running, the oldest first:
+instances() { timeout 2 hyprctl instances 2>/dev/null | sed -n 's/^instance \(.*\):$/\1/p'; }
+# Is Hyprland $1 gone? Then it crashed: the one that start-hyprland starts in its
+# place has another name. (Not if they can't be listed.)
+gone() {
+    local running
+    running=$(instances)
+    [[ -n $running && $'\n'$running$'\n' != *$'\n'"$1"$'\n'* ]]
+}
+# Which one does process $1 belong to: "ours", "another" or one that's "gone"?
+# (If one of the two doesn't say: ours.)
+whose() {
+    local theirs
+    theirs=$(tr '\0' '\n' 2>/dev/null <"/proc/$1/environ" | sed -n 's/^HYPRLAND_INSTANCE_SIGNATURE=//p')
+    if [[ -z $theirs || -z ${HYPRLAND_INSTANCE_SIGNATURE:-} || $theirs == "$HYPRLAND_INSTANCE_SIGNATURE" ]]; then echo ours
+    elif gone "$theirs"; then echo gone
+    else echo another; fi
+}
+# The running hyprlocks. (Only of this user: another one may be locked too.)
+hyprlocks() {  # hyprlocks ours|gone
+    local pid
+    for pid in $(pgrep -x -u "$me" hyprlock); do
+        [[ $(whose "$pid") != "$1" ]] || echo "$pid"
+    done
+}
+# Kill them, wherever they hang, but first end the felineos-locks that watch over
+# them: those would start a new one right away. Fails if there was no hyprlock.
+clear_locks() {  # clear_locks ours|gone
+    local pid pids
+    for pid in $(pgrep -u "$me" -f '^([^ ]*/)?(sh -c |bash |env bash )?([^ ]*/)?felineos-lock( .*)?$'); do
+        [[ $pid == "$$" || $pid == "$PPID" || $(whose "$pid") != "$1" ]] || kill "$pid" 2>/dev/null
+    done
+    mapfile -t pids < <(hyprlocks "$1")
+    (( ${#pids[@]} )) && kill -KILL "${pids[@]}" 2>/dev/null
+}
+
 if [[ ${1:-} == --restart ]]; then
-    pkill -KILL -x -u "$(id -u)" hyprlock && sleep 1
+    # A text console belongs to no Hyprland: take the one that gets the new lock
+    # screen below (the first), and leave the lock screen of a second one alone.
+    if gone "${HYPRLAND_INSTANCE_SIGNATURE:-}"; then
+        HYPRLAND_INSTANCE_SIGNATURE=$(instances | head -n 1)
+    fi
+    clear_locks gone
+    clear_locks ours && sleep 1
     # A lock screen started while this text console is showing never comes up
     # (tested 2026-12-07): wait in the background until the user switches back
     # to the desktop, then lock again (gives up waiting after 5 minutes).
@@ -19,27 +72,270 @@ if [[ ${1:-} == --restart ]]; then
             sleep 0.5
         done
         sleep 1
-        hyprctl -i 0 dispatch "hl.dsp.exec_cmd(\"felineos-lock\")"' _ "$here" >/dev/null 2>&1 </dev/null
+        hyprctl -i "$2" dispatch "hl.dsp.exec_cmd(\"felineos-lock --plain\")"' _ "$here" "${HYPRLAND_INSTANCE_SIGNATURE:-0}" >/dev/null 2>&1 </dev/null
     echo "Now go back to the desktop (Ctrl+Alt+F1): a new lock screen comes up, type your password there."
     exit 0
 fi
-pgrep -x -u "$(id -u)" hyprlock >/dev/null && exit 0   # (only ours: another user may be locked too)
-if [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hyprlock.conf ]]; then
-    exec hyprlock "$@"
+# Only questions: these don't lock.
+case ${1:-} in -h|--help|-V|--version) exec hyprlock "$@" ;; esac
+
+DEFAULT_CONF=/usr/share/felineos/config/hypr/hyprlock.conf
+DEFAULT_WALLPAPER=/usr/share/backgrounds/felineos/black-cat.png
+CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+
+log() {
+    echo "felineos-lock: $*" >&2
+    logger -t felineos-lock -p user.warning -- "$*" 2>/dev/null
+}
+
+# Is the session locked? Prints true or false, or something else if Hyprland
+# doesn't answer.
+locked() { timeout 2 hyprctl locked 2>/dev/null; }
+# (start-hyprland starts a crashed Hyprland again, and ends with one that ended.)
+desktop_runs() { pgrep -x -u "$me" 'Hyprland|start-hyprland' >/dev/null; }
+# The files that felineos-locks of the same Hyprland wait for each other with.
+turns=${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/felineos-lock${HYPRLAND_INSTANCE_SIGNATURE:+.$HYPRLAND_INSTANCE_SIGNATURE}}
+
+# Whether the user's own hyprlock.conf ($1) looks like it shows a password field:
+# balanced braces, sourced files that exist, and a field on a connected monitor.
+# hyprlock itself doesn't complain: it locks with a black screen.
+usable_conf() {
+    local file monitors
+    grep -qE '^[[:space:]]*(input-field|source[[:space:]]*=)' "$1" 2>/dev/null || return 1
+    awk '{ sub(/#.*/, ""); o += gsub(/\{/, ""); c += gsub(/\}/, ""); if (c > o) exit 1 }
+         END { if (o != c) exit 1 }' "$1" || return 1
+    while IFS= read -r file; do
+        file=${file/#\~/$HOME}
+        [[ $file != *[\$*?[]* ]] || continue       # a variable or pattern: can't tell
+        [[ $file == /* ]] || file=${1%/*}/$file
+        [[ -r $file ]] || return 1
+    done < <(sed -nE 's/^[[:space:]]*source[[:space:]]*=[[:space:]]*([^#]*[^#[:space:]]).*/\1/p' "$1")
+    ! grep -qE '^[[:space:]]*source[[:space:]]*=' "$1" || return 0    # the field may be in there
+    monitors=$(timeout 2 hyprctl monitors 2>/dev/null) && [[ -n $monitors ]] || return 0
+    # The monitor of each field, "" for all of them.
+    while IFS= read -r file; do
+        [[ -n $file && $file != *\$* && $monitors != *"${file#desc:}"* ]] || return 0
+    done < <(awk '{ sub(/#.*/, "") }
+        /^[ \t]*input-field/ { f = 1; m = "" }
+        f && /^[ \t]*monitor[ \t]*=/ { m = $0; sub(/^[^=]*=[ \t]*/, "", m); sub(/[ \t]+$/, "", m) }
+        f && /\}/ { print m; f = 0 }' "$1")
+    return 1
+}
+
+# One at a time (only until the screen is locked). Not forever: a stuck one
+# mustn't keep the screen unlocked.
+my_turn=0
+take_turn() {
+    if [[ -n $turns ]] && { exec 8>"$turns.lock"; } 2>/dev/null; then
+        flock -w 15 8
+    fi
+    my_turn=1
+}
+take_turn
+clear_locks gone        # (they can't lock our screen any more)
+if [[ -n $(hyprlocks ours) ]]; then
+    # Locked already, or still starting. But one that's left over after an
+    # unlock, stuck, doesn't lock anything.
+    for _ in {1..30}; do
+        state=$(locked)
+        [[ $state != true ]] || exit 0
+        [[ $state == false ]] || { log "a hyprlock is running, but Hyprland doesn't say if the screen is locked: ${state:-no answer}"; exit 0; }
+        [[ -n $(hyprlocks ours) ]] || break
+        sleep 0.1
+    done
+    if clear_locks ours; then log "a stuck hyprlock wasn't locking the screen: replaced it"; fi
 fi
-conf=$(felineos-theme path hypr/hyprlock.conf)
-# The theme's lock screen shows the felineOS wallpaper: swap in the user's.
-# On the live USB the password field says what the password is ("feline").
-wallpaper=$(felineos-wallpaper path)
-live=0
-[[ -d /run/archiso ]] && live=1
-if [[ ($wallpaper != /usr/share/backgrounds/felineos/black-cat.png || $live == 1) && -n ${XDG_RUNTIME_DIR:-} ]]; then
-    tmp=$XDG_RUNTIME_DIR/felineos-hyprlock.conf
-    WP=$wallpaper LIVE=$live awk '
-        /^[[:space:]]*path = \/usr\/share\/backgrounds\/felineos\/black-cat\.png$/ {
-            print substr($0, 1, index($0, "path") - 1) "path = " ENVIRON["WP"]; next }
-        ENVIRON["LIVE"] == 1 && /^[[:space:]]*placeholder_text = / {
-            print substr($0, 1, index($0, "placeholder_text") - 1) "placeholder_text = <i>password: feline</i>"; next }
-        1' "$conf" > "$tmp" && conf=$tmp
+
+tmp=
+trap '[[ -z $tmp ]] || rm -rf -- "$tmp"' EXIT
+trap 'exit 143' TERM
+
+# Set conf to a new file holding $1, in the first place that can be written.
+save_conf() {
+    conf=
+    if [[ -n ${XDG_RUNTIME_DIR:-} ]] && { printf '%s\n' "$1" > "$XDG_RUNTIME_DIR/felineos-hyprlock.conf.$$"; } 2>/dev/null &&
+        mv -f -- "$XDG_RUNTIME_DIR/felineos-hyprlock.conf.$$" "$XDG_RUNTIME_DIR/felineos-hyprlock.conf"; then
+        conf=$XDG_RUNTIME_DIR/felineos-hyprlock.conf
+        return
+    fi
+    [[ -z ${XDG_RUNTIME_DIR:-} ]] || rm -f -- "$XDG_RUNTIME_DIR/felineos-hyprlock.conf.$$" 2>/dev/null
+    local dir
+    for dir in /tmp "$HOME"; do
+        [[ -n $tmp ]] || tmp=$(mktemp -d "$dir/.felineos-lock.XXXXXX" 2>/dev/null) || continue
+        { printf '%s\n' "$1" > "$tmp/hyprlock.conf"; } 2>/dev/null && { conf=$tmp/hyprlock.conf; return; }
+        rm -rf -- "$tmp"; tmp=
+    done
+    return 1
+}
+
+# The felineOS lock screen in the current theme, as a file of our own: a theme
+# change may take the theme's file away at any moment. It's read in one go (a
+# theme's files are replaced whole, never written to), and no lock is waited for.
+theme_conf() {
+    local file text='' wallpaper link
+    for file in "$CONFIG_HOME/felineos/theme/hypr/hyprlock.conf" "$DEFAULT_CONF"; do
+        { text=$(<"$file"); } 2>/dev/null
+        [[ $text == *input-field*'}' ]] && break    # whole
+        text=
+    done
+    [[ -n $text ]] || return 1
+    # It shows the felineOS wallpaper: swap in the user's. Through a link with a
+    # fixed name: in hyprlock.conf a picture's own name could add settings, even
+    # commands (a line break), or be cut short (#, $).
+    wallpaper=$(timeout 2 felineos-wallpaper path 2>/dev/null)
+    if [[ $wallpaper == /* && $wallpaper != "$DEFAULT_WALLPAPER" && ${XDG_RUNTIME_DIR:-} =~ ^/[A-Za-z0-9/_.-]+$ ]]; then
+        link=${wallpaper##*.}
+        case ${link,,} in jpg|jpeg) link=jpg ;; webp) link=webp ;; *) link=png ;; esac
+        link=$XDG_RUNTIME_DIR/felineos-lock-wallpaper.$link
+        if ln -sfn -- "$wallpaper" "$link" 2>/dev/null; then
+            text=${text//"path = $DEFAULT_WALLPAPER"/"path = $link"}
+        fi
+    fi
+    # On the live USB the password field says what the password is ("feline").
+    if [[ -d /run/archiso ]]; then
+        text=${text//placeholder_text = *([^$'\n'])/"placeholder_text = <i>password: feline</i>"}
+    fi
+    save_conf "$text"
+}
+
+minimal_conf() {
+    save_conf 'general {
+    ignore_empty_input = true
+}
+background {
+    color = rgba(101010ff)
+}
+input-field {
+    size = 320, 56
+    outline_thickness = 3
+    fade_on_empty = false
+    position = 0, 0
+    halign = center
+    valign = center
+}' || conf=/dev/null    # an empty config: a black screen, but locked (type the password, Enter)
+}
+
+# If the screen is locked already, and only the lock screen is gone, Hyprland lets
+# a new one in only with this setting. felineOS's hyprland.lua has it, but isn't
+# used after a crash (safe mode). In all of them: if ours crashed while we ran,
+# hyprlock now locks the one that took its place.
+allow_new_lock() {
+    local name
+    for name in $(instances); do
+        timeout 2 hyprctl -i "$name" eval 'hl.config({ misc = { allow_session_lock_restore = true } })'
+    done >/dev/null 2>&1
+}
+
+# Run hyprlock with these arguments until it ends. was_locked: whether it locked.
+run_hyprlock() {
+    local pid state='' _
+    was_locked=0
+    [[ $(locked) == false ]] || allow_new_lock
+    hyprlock "$@" 8>&- 9>&- &
+    pid=$!
+    # It locks within a second or so.
+    for _ in {1..100}; do
+        state=$(locked)
+        if [[ $state == true ]]; then was_locked=1; break; fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if [[ $state == false ]] && kill -0 "$pid" 2>/dev/null; then
+        log "hyprlock didn't lock the screen in 10 seconds"
+        kill -KILL "$pid"
+    fi
+    exec 8>&-
+    my_turn=0
+    wait "$pid" 2>/dev/null
+}
+
+# From the user's own lock screen to a minimal one. The arguments only once: they
+# may be what's wrong.
+steps=(theme default minimal)
+plainer=0
+own=$CONFIG_HOME/hypr/hyprlock.conf
+if [[ ${1:-} == --plain ]]; then
+    shift
+    steps=(minimal)
+elif [[ -f $own ]]; then
+    if usable_conf "$own"; then
+        steps=(own "${steps[@]}")
+    else
+        plainer=1
+        log "$own can't be read, is broken or has no input-field for this monitor: using the felineOS lock screen"
+    fi
 fi
-exec hyprlock -c "$conf" "$@"
+i=0
+held=0      # 1: a lock screen crashed, but the session is still locked
+warned=0
+while :; do
+    if (( i >= ${#steps[@]} )); then
+        # Every lock screen failed. Keep trying the minimal one: if the session is
+        # locked, nobody could unlock it any more; if it isn't, it must get
+        # locked (an update may just be replacing hyprlock).
+        desktop_runs || exit 1
+        if (( held )); then
+            sleep 3
+            [[ $(locked) != false ]] || exit 0      # (no answer: better try again)
+            [[ -z $(hyprlocks ours) ]] || exit 0
+        else
+            if (( ! warned )); then
+                warned=1
+                # One that keeps trying is enough.
+                if [[ -n $turns ]] && { exec 9>"$turns.retry"; } 2>/dev/null; then
+                    flock -n 9 || exit 0
+                fi
+                log "THE SCREEN IS NOT LOCKED: hyprlock doesn't work. Trying again until it does"
+                notify-send -a felineOS -u critical "The screen is NOT locked yet" \
+                    "Still trying. If it stays like this, log out or shut down before you leave the PC." 2>/dev/null
+            fi
+            sleep 1
+        fi
+        i=$(( ${#steps[@]} - 1 ))
+    fi
+    # Not the first try: another felineos-lock may have locked the screen since,
+    # and a second lock screen would lock it again after the password.
+    if (( ! held && ! my_turn )); then
+        take_turn
+        [[ $(locked) != true ]] || exit 0
+    fi
+    case ${steps[i]} in
+        own)     args=() ;;     # hyprlock finds it by itself
+        theme)   theme_conf || { i=$((i + 1)); continue; }
+                 args=(-c "$conf") ;;
+        default) args=(-c "$DEFAULT_CONF") ;;
+        minimal) minimal_conf; args=(-c "$conf") ;;
+    esac
+    began=$SECONDS
+    run_hyprlock "${args[@]}" "$@"
+    rc=$?
+    set --
+    state=$(locked)
+    if [[ $state != true && $state != false && $rc != 0 ]] && (( was_locked || held )); then
+        # hyprlock crashed and Hyprland doesn't answer (a graphics reset, waking
+        # up): not an unlock. Unless Hyprland is gone too (logged out), there
+        # must be a new lock screen, or nobody could type the password.
+        for _ in {1..5}; do
+            desktop_runs || exit 0
+            sleep 1
+            state=$(locked)
+            [[ $state != true && $state != false ]] || break
+        done
+        [[ $state == false ]] || state=true
+    fi
+    if [[ $state == true ]]; then
+        held=1
+        # Still locked, but this lock screen is gone (hyprlock unlocks before it
+        # ends): a crash, unless another one has taken over.
+        [[ -z $(hyprlocks ours) ]] || exit 0
+    elif (( was_locked )) || [[ $state != false && $rc == 0 ]]; then
+        # Unlocked: hyprlock's exit code doesn't matter any more. (0 is also
+        # only possible after locking, for when Hyprland doesn't tell.)
+        (( i == 0 && ! plainer )) || notify-send -a felineOS "Lock screen" \
+            "The lock screen's settings didn't work, so a plainer one was used. More: journalctl -t felineos-lock" 2>/dev/null
+        exit 0
+    fi
+    log "hyprlock ended (exit $rc) without unlocking, config: ${steps[i]}"
+    # A crash after a long time isn't the config's fault: the same one again.
+    (( was_locked && SECONDS - began > 60 )) || i=$((i + 1))
+done

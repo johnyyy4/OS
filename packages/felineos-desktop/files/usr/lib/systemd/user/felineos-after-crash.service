@@ -1,0 +1,18 @@
+# felineOS: after a crash of Hyprland, start-hyprland starts it again without any of
+# felineOS's settings and programs (safe mode). This brings back the lock screen and
+# what locks before a sleep: see felineos-idle.
+[Unit]
+Description=Lock screen and idle times after a crash of Hyprland
+# (many tries mustn't keep it from starting after the next crash)
+StartLimitIntervalSec=0
+
+[Service]
+# (exec: the session doesn't wait for it)
+Type=exec
+ExecStart=/usr/bin/felineos-idle after-crash
+# Without a lock screen nobody could type the password, so if it couldn't start one, it
+# tries again: after 2 seconds, then less and less often.
+Restart=on-failure
+RestartSec=2
+RestartSteps=4
+RestartMaxDelaySec=30

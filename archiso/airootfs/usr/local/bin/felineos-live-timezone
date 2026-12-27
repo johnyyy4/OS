@@ -5,6 +5,7 @@
 # island's clock reads the new zone by itself (felineos-island-stats); Waybar is
 # reloaded (SIGUSR2) for a bar with its own clock, which caches the timezone.
 # The installed system sets the timezone in the installer instead.
+umask 022   # (runs as root, like every script of ours that does)
 
 deadline=$((SECONDS + 300))
 while (( SECONDS < deadline )); do

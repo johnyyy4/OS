@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+# felineos-sleep-check: may the PC go to sleep now? Not while a lock screen was
+# asked for but the screen isn't locked: it would wake up unlocked.
+# Run as root before every kind of sleep (felineos-sleep-check.service); if it
+# fails, systemd cancels the sleep. It has to be done here: logind waits only 5
+# seconds for hypridle, then sleeps anyway.
+#
+# "Asked for" = the user's felineos-lock (it runs until the screen is unlocked
+# again) or hyprlock is running, or a hypridle that locks before a sleep: one with
+# felineOS's own hypridle.conf, or one that still holds up the sleep (with
+# inhibit_sleep = 3 it lets go only once the screen is locked). So this also catches
+# a lock screen that crashed before we looked. (Not with a user's own hypridle.conf
+# that has another lock program and no inhibit_sleep = 3: then a crashed lock screen
+# can't be told from none.)
+# Nobody asked (locking turned off, another desktop, a text login, the live USB),
+# or locked: sleep. Asked, but Hyprland doesn't answer: that isn't "locked", so
+# no sleep. Nor if it can't be found out whether somebody asked, or while a Hyprland
+# that crashed isn't back yet.
+#
+# Without its hypridle nobody is left who'd ask, so then the screen has to be locked:
+# in a Hyprland that crashed (it comes back in safe mode, without its autostart), until
+# it has a hypridle again (felineos-after-crash.service), and in one where felineos-idle
+# is trying to start hypridle again.
+#
+# Everything read from a user's session can be made up by that user, so it only
+# counts for their own screen, and is only compared, never run or opened.
+# (journalctl -t felineos-lock)
+#
+# Exits with 0 (sleep) or 75 (no sleep, and the users were told). With anything
+# else, felineos-sleep-check-failed.service runs `felineos-sleep-check --failed`,
+# which tells them that the check itself broke.
+set -uo pipefail
+umask 022
+PATH=/usr/bin
+export LC_ALL=C
+
+(( EUID == 0 )) || { echo "felineos-sleep-check: systemd runs this as root before sleep" >&2; exit 1; }
+
+WAIT=1000       # for the lock screen to come up (after logind's 5 seconds)
+GRACE=100       # for hypridle to start one at all
+# (the same processes as in felineos-lock --restart)
+LOCK_RE='^([^ ]*/)?(sh -c |bash |env bash )?([^ ]*/)?felineos-lock( .*)?$'
+CRASHED_RE='^([^ ]*/)?Hyprland( .*)? --safe-mode( |$)'
+IDLE_RE='^([^ ]*/)?(sh -c |bash |env bash )?([^ ]*/)?felineos-idle start$'
+IDLE_CONF=/usr/share/felineos/config/hypr/hypridle.conf
+
+# In 1/100 seconds since the start of the PC: never jumps, like the time of day can.
+now() { local up; read -r up _ </proc/uptime; echo "${up/./}"; }
+
+# Run a command as user $1, with nothing of root's and nothing of the user's
+# environment, for 2 seconds at most.
+as_user() {
+    local uid=$1 gid
+    shift
+    gid=$(id -g -- "$uid" 2>/dev/null) || return 1
+    timeout -k 1 2 setpriv --reuid="$uid" --regid="$gid" --clear-groups \
+        --inh-caps=-all --bounding-set=-all --no-new-privs \
+        env -i PATH=/usr/bin XDG_RUNTIME_DIR="/run/user/$uid" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@" \
+        </dev/null 2>/dev/null | head -c 8192 | tr -d '\0'
+}
+
+# Users logged in at this PC. Not over ssh: they have no screen here, and
+# mustn't be able to keep the PC awake.
+desktop_users() {
+    local list
+    list=$(timeout -k 1 5 loginctl list-sessions --json=short 2>/dev/null) && [[ $list == \[* ]] &&
+        jq -r '.[] | select(.seat != null and (.class | startswith("user"))) | .uid' <<<"$list" 2>/dev/null |
+        sort -u && return
+    # logind doesn't answer ("nobody" is an empty list, not nothing at all):
+    # everybody who runs Hyprland.
+    ps -C Hyprland -o uid= | tr -d ' ' | sort -u
+}
+
+running() { pgrep -r D,R,S,T -u "$@"; }     # (a zombie doesn't lock anything)
+
+# " UID:PID UID:PID " of the hypridles that still hold up the sleep. Fails if
+# they can't be listed.
+holding() {
+    local list
+    list=$(timeout -k 1 2 systemd-inhibit --list --json=short 2>/dev/null |
+        jq -r '.[] | select(.who == "hypridle" and .mode == "delay" and (.what | split(":") | index("sleep"))) | "\(.uid):\(.pid)"' 2>/dev/null) || return
+    echo " ${list//$'\n'/ } "
+}
+
+# The Hyprland that process $1 belongs to; empty if it doesn't say.
+instance_of() {
+    local var
+    while IFS= read -r -d '' var; do
+        [[ $var == HYPRLAND_INSTANCE_SIGNATURE=* ]] || continue
+        var=${var#*=}
+        [[ $var =~ ^[A-Za-z0-9_]{1,200}$ ]] && echo "$var"
+        return
+    done 2>/dev/null <"/proc/$1/environ"
+}
+
+# Did a Hyprland of user $1 crash, and is start-hyprland just starting it again?
+# It comes back unlocked, unless it was locked already.
+relaunching() {
+    local pid
+    for pid in $(running "$1" -x start-hyprland); do
+        running "$1" -x Hyprland -P "$pid" >/dev/null || return 0
+    done
+    return 1
+}
+
+# The running Hyprlands of user $1, "NAME PID", the newest last.
+instances() {
+    as_user "$1" hyprctl instances | awk '
+        /^instance [A-Za-z0-9_]+:$/ { sub(/:$/, "", $2); name = $2 }
+        $1 == "pid:" && $2 ~ /^[0-9]+$/ && name != "" { print name, $2; name = "" }'
+}
+
+# Is the screen of user $1, Hyprland $2, open? (It is unless Hyprland says it's
+# locked.) If that Hyprland is gone, it crashed: the screen shows the newest one.
+# Without any there is no screen: a lock left over mustn't keep the PC awake.
+screen_open() {
+    local instance=$2 list
+    if ! running "$1" -x Hyprland >/dev/null; then
+        relaunching "$1"
+        return
+    fi
+    list=$(instances "$1" | cut -d ' ' -f 1)
+    [[ -n $instance && $'\n'$list$'\n' == *$'\n'"$instance"$'\n'* ]] || instance=${list##*$'\n'}
+    [[ $(as_user "$1" hyprctl -i "${instance:-0}" locked) != true ]]
+}
+
+# Show it in the session of user $1. logind tries again every half a minute while
+# the lid is closed, felineos-idle-suspend every 5 minutes: each message replaces
+# the last one. (By its name, not its number: after a new login that number may
+# belong to another program's message.)
+notify() {
+    as_user "$1" notify-send -a felineOS -u critical \
+        -h string:x-canonical-private-synchronous:felineos-sleep "Not going to sleep" "$2" >/dev/null
+}
+
+# For the text consoles and the journal. After the notifications, and not for
+# long: neither may keep the users from being told.
+report() {
+    echo "felineos-sleep-check: $1" >&2
+    timeout -k 1 4 wall -t 2 "felineOS: $1"
+    timeout -k 1 2 logger -t felineos-lock -p user.warning -- "$1"
+}
+
+mapfile -t users < <(desktop_users)
+
+if [[ ${1:-} == --failed ]]; then
+    for uid in "${users[@]}"; do
+        notify "$uid" "The check whether the screen is locked doesn't work. More: journalctl -u felineos-sleep-check"
+    done
+    report "not going to sleep: the check whether the screen is locked doesn't work (journalctl -u felineos-sleep-check)"
+    exit 0
+fi
+
+# If one of these is broken, a lock screen that was asked for looks like none.
+[[ -n $(running 0 .) && $(jq -n 1 </dev/null) == 1 ]] || { echo "felineos-sleep-check: pgrep or jq doesn't work" >&2; exit 1; }
+
+declare -A asked=()     # "uid instance" of the screens that must get locked first
+declare -A open=()      # those that aren't locked
+start=$(now)
+while :; do
+    began=$(now) starting=0 unknown=0 crashed=()
+    held=$(holding) || unknown=1
+    for uid in "${users[@]}"; do
+        # Once asked for, it stays asked for: a felineos-lock that dies here
+        # didn't lock the screen, and a locked one may be unlocked again while
+        # we wait for another.
+        mapfile -t pids < <(running "$uid" -f "$LOCK_RE"; running "$uid" -x hyprlock)
+        for pid in "${pids[@]}"; do asked["$uid $(instance_of "$pid")"]=1; done
+        waited=$(( $(now) - start ))
+        idle=' '        # the Hyprlands that have a hypridle
+        while read -r pid; do
+            instance=$(instance_of "$pid")
+            idle+="$instance "
+            if [[ $held == *" $uid:$pid "* ]] || grep -qzxF -- "$IDLE_CONF" "/proc/$pid/cmdline" 2>/dev/null; then
+                asked["$uid $instance"]=1
+            elif (( unknown || (${#pids[@]} == 0 && waited < GRACE) )) && screen_open "$uid" "$instance"; then
+                starting=1      # hypridle may be just about to start felineos-lock
+            fi
+        done < <(running "$uid" -x hypridle)
+        for pid in $(running "$uid" -f "$CRASHED_RE"); do
+            instance=$(instances "$uid" | awk -v pid="$pid" '$2 == pid { print $1 }')
+            [[ $idle == *" $instance "* ]] || asked["$uid $instance"]=1
+        done
+        for pid in $(running "$uid" -f "$IDLE_RE"); do
+            instance=$(instance_of "$pid")
+            [[ $idle == *" $instance "* ]] || asked["$uid $instance"]=1
+        done
+        ! relaunching "$uid" || crashed+=("$uid")
+    done
+    open=()
+    for key in "${!asked[@]}"; do
+        if screen_open "${key%% *}" "${key#* }"; then open["$key"]=1; fi
+    done
+    (( ${#open[@]} || ${#crashed[@]} || starting )) || exit 0
+    # (Another user's programs can be so slow that all of the time went by in the first
+    # look: one more then, because a lock screen may have been asked for meanwhile.)
+    (( $(now) - start < WAIT || (${#open[@]} == 0 && began - start < GRACE) )) || break
+    sleep 0.2
+done
+# (Only a slow last look for a lock screen that nobody asked for. But if it could
+# not be found out whether somebody did, this check is broken.)
+(( ${#open[@]} || ${#crashed[@]} )) || exit "$unknown"
+
+declare -A affected=()
+why="a desktop crashed and isn't back yet, and it may come back unlocked"
+for uid in "${crashed[@]}"; do affected[$uid]=crashed; done
+for key in "${!open[@]}"; do
+    affected[${key%% *}]=1
+    why="a lock screen was asked for, but the screen isn't locked"
+done
+for uid in "${!affected[@]}"; do
+    # Then Hyprland couldn't be asked, and notify can't show anything either.
+    as_user "$uid" true || why="can't find out whether the screen is locked (running a program as the user failed)"
+done
+for uid in "${users[@]}"; do
+    if [[ ${affected[$uid]:-} == crashed ]]; then
+        :       # (no desktop that could show it)
+    elif [[ -n ${affected[$uid]:-} ]]; then
+        body="The lock screen isn't working, so the PC would wake up unlocked."
+        [[ -z $(running "$uid" -f "$IDLE_RE") || -n $(running "$uid" -x hypridle) ]] \
+            || body="hypridle, which locks the screen, isn't running. Lock it first: Super+L"
+        [[ -z $(running "$uid" -f "$CRASHED_RE") ]] \
+            || body="The desktop crashed, and since then the screen can't be locked. Log out and in again."
+        notify "$uid" "$body"
+    elif running "$uid" -x Hyprland >/dev/null; then
+        notify "$uid" "Another user's screen isn't locked, so it would wake up unlocked."
+    fi
+done
+report "not going to sleep: $why (user ID ${!affected[*]})"
+exit 75

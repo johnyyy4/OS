@@ -1,15 +1,88 @@
 #!/usr/bin/env bash
 # felineos-power: log out / suspend / reboot / shut down menu.
 # Opened with Super+Shift+E or the power button in Waybar.
+#
+# Usage:
+#   felineos-power                             the menu
+#   felineos-power suspend|reboot|poweroff     do it, and say so if it's refused
+#   felineos-power logout                      the same
+#   felineos-power updating                    are packages being installed? Only then 0
+#   (All of them are refused while packages are being installed.)
 set -uo pipefail
+
+refused() {  # refused TITLE TEXT
+    notify-send -a felineOS -u critical "$1" "$2"
+    echo "felineos-power: $1: $2" >&2
+    exit 1
+}
+# Another program's text for a message: no markup (mako would obey it) or
+# control characters, and at most $2 characters.
+plain() {
+    local LC_ALL=C.UTF-8 text
+    text=${1//[[:cntrl:]<>&]/ }
+    echo "${text:0:$2}"
+}
+# The programs that block a shutdown or sleep. Another user's not by its name: it
+# could call itself "felineOS update".
+blockers() {
+    systemd-inhibit --list --json=short 2>/dev/null \
+        | jq -r --argjson me "$UID" '[.[] | select((.mode | startswith("block")) and (.what | test("shutdown|sleep")))
+            | if .uid == 0 or .uid == $me then .who else "a program of another user" end] | unique | join(", ")' 2>/dev/null
+}
+
+# A program can block these, and systemctl only says so in a terminal: without a
+# message, nothing would seem to happen. Outside a terminal it doesn't say which
+# program, so look that up. A pacman in a terminal doesn't block them by itself.
+power() {
+    local err who
+    if updating; then
+        refused "An update is being installed" "Wait until it's done, then try again."
+    fi
+    err=$(systemctl "$1" 2>&1) && exit 0
+    who=$(blockers)
+    if [[ $err != *nhibit* ]]; then
+        refused "That didn't work" "$(plain "${err:-systemctl $1 failed}" 150)"
+    else
+        refused "Another program is busy" "It doesn't allow this now: $(plain "${who:-unknown}" 80)"
+    fi
+}
+
+# Is pacman changing the system? Its lock file alone doesn't say: a pacman that
+# was killed leaves it behind. And only a pacman that root started (-U): a user can give
+# that name to a program that runs as root for everybody, like su.
+# (felineos-update blocks a shutdown all the while.)
+updating() {
+    [[ $(blockers) == *"felineOS update"* ]] \
+        || { [[ -e /var/lib/pacman/db.lck ]] && pgrep -r D,R,S,T -U 0 -x pacman >/dev/null; }
+}
+
+# Logging out ends every program of the session 10 seconds later, also the
+# terminal pacman runs in, and nothing in systemd stops that.
+log_out() {
+    local out
+    if updating; then
+        refused "An update is being installed" "Logging out would cut it off. Wait until it's done, then try again."
+    fi
+    out=$(timeout 5 hyprctl dispatch 'hl.dsp.exit()' 2>&1)
+    [[ $out == ok* ]] || refused "That didn't work" "$(plain "${out:-no answer from Hyprland}" 150)"
+    exit 0
+}
+
+case ${1:-} in
+    "") ;;
+    suspend|reboot|poweroff) power "$1" ;;
+    logout) log_out ;;
+    updating) updating; exit ;;
+    *)  echo "felineos-power: unknown command '$1' (suspend, reboot, poweroff, logout or updating)" >&2; exit 1 ;;
+esac
 
 items=("󰌾  Lock" "󰍃  Log out" "󰤄  Suspend" "󰜉  Reboot" "󰐥  Shut down")
 
 choice=$(printf '%s\n' "${items[@]}" | felineos-menu --dmenu --minimal-lines --prompt "Power  ") || exit 0
 case $choice in
     *Lock)      exec felineos-lock ;;
-    *"Log out") exec hyprctl dispatch 'hl.dsp.exit()' ;;
-    *Suspend)   exec systemctl suspend ;;
-    *Reboot)    exec systemctl reboot ;;
-    *"Shut down") exec systemctl poweroff ;;
+    *"Log out") log_out ;;
+    *Suspend)   power suspend ;;
+    *Reboot)    power reboot ;;
+    *"Shut down") power poweroff ;;
 esac

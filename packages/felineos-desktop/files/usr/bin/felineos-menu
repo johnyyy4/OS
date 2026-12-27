@@ -6,6 +6,19 @@
 # If fuzzel can't start at all, it says so in a notification instead of the
 # menu silently not opening. That happened on 2026-12-07: an Arch update left
 # fuzzel without a library it needs, and every menu and bar button looked dead.
+
+# The panel closes when one of its buttons opens a menu (or a menu opens over
+# it). Once it's gone, Hyprland gives the keyboard back to the window below, and
+# a fuzzel that's already there would lose it and quit: wait for that.
+panel_open() { [[ $(timeout 2 hyprctl layers 2>/dev/null) == *"namespace: felineos-panel"* ]]; }
+if panel_open; then
+    felineos-panel close
+    for _ in {1..20}; do
+        panel_open || break
+        sleep 0.05
+    done
+fi
+
 err=$(mktemp -t felineos-menu.XXXXXX 2>/dev/null) || exec fuzzel "$@"
 fuzzel "$@" 2>"$err"
 rc=$?

@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# felineos-idle: hypridle dims the screen, locks it, turns it off and suspends when
+# nobody uses the PC (/usr/share/felineos/config/hypr/hypridle.conf). This starts it
+# and does what it can't do by itself.
+#
+# Usage:
+#   felineos-idle start         start hypridle, and again if it ends (autostart in
+#                               hyprland.lua)
+#   felineos-idle after-crash   Hyprland crashed: start hypridle again, and the lock
+#                               screen (felineos-after-crash.service)
+#   felineos-idle dim           (hypridle.conf) nobody's there: a dark screen
+#   felineos-idle undim         (hypridle.conf) somebody's back: as bright as before
+#   felineos-idle screen-off    (hypridle.conf) nobody's there
+#   felineos-idle screen-on     (hypridle.conf) somebody's back
+#   felineos-idle woke-up       (hypridle.conf) after a sleep, or one that was cancelled
+set -uo pipefail
+AGAIN=300       # seconds between two tries, if hypridle still can't start after a few
+LONG=3600       # longer than any of its times
+
+# Does this Hyprland have a hypridle already?
+has_hypridle() {
+    local pid
+    for pid in $(pgrep -u "$UID" -x hypridle); do
+        ! grep -qzxF -- "HYPRLAND_INSTANCE_SIGNATURE=${HYPRLAND_INSTANCE_SIGNATURE:-}" "/proc/$pid/environ" 2>/dev/null || return 0
+    done
+    return 1
+}
+# Is this Hyprland gone: logged out, or crashed? (The one that start-hyprland starts in
+# its place has another name.) No answer isn't a yes. An empty list is one: ours was in
+# it before it started anything, and the new one gets in only after a moment.
+gone() {
+    local list
+    pgrep -u "$UID" -x Hyprland >/dev/null
+    (( $? != 1 )) || return 0
+    list=$(timeout 2 hyprctl instances 2>/dev/null) || return 1
+    [[ $list != *"instance ${HYPRLAND_INSTANCE_SIGNATURE:-}:"* ]]
+}
+
+# hypridle ends when it loses its connection to Hyprland or to logind, and without it
+# nothing locks the screen any more, not even before a sleep. So this stays, and starts
+# it again as long as this Hyprland runs. (felineos-sleep-check knows this script: while
+# there's no hypridle, the PC only sleeps if the screen is locked.)
+start() {
+    local rc began cmd fails=0
+    # Not on the live USB: it would suspend in the middle of a long install.
+    [[ ! -d /run/archiso ]] || exit 0
+    # One is enough for each Hyprland. (One whose hypridle was just ended needs a moment.)
+    if [[ -n ${XDG_RUNTIME_DIR:-} ]] && { exec 9>"$XDG_RUNTIME_DIR/felineos-idle.lock.${HYPRLAND_INSTANCE_SIGNATURE:-}"; } 2>/dev/null; then
+        flock -w 2 9 || exit 0
+    fi
+    while ! has_hypridle; do
+        # Whatever dimmed the screen is gone (it crashed, or that was another login), and
+        # this one doesn't know about it. (In the background: locking can't wait for it.)
+        undim 9>&- &
+        # (hypridle finds the user's own hypridle.conf by itself)
+        cmd=(hypridle)
+        [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hypridle.conf ]] || cmd+=(-c /usr/share/felineos/config/hypr/hypridle.conf)
+        began=$SECONDS
+        "${cmd[@]}" 9>&-
+        rc=$?
+        undim 9>&- &
+        # Somebody ended it (SIGHUP, SIGINT, SIGTERM): it stays off. By itself it never
+        # ends on purpose, not even with exit code 0.
+        case $rc in 129|130|143) exit 0 ;; esac
+        # Is the screen off because nobody's there? The next hypridle doesn't know that,
+        # and wouldn't turn it on when somebody comes back.
+        if [[ -e $away ]]; then
+            rm -f -- "$away"
+            screens on >/dev/null 2>&1 9>&- &
+        fi
+        (( SECONDS - began < LONG )) || fails=0
+        fails=$((fails + 1))
+        (( fails != 5 )) || notify-send -a felineOS -u critical "The screen won't lock by itself" \
+            "Lock it with Super+L before you leave. hypridle, which does it, can't start or keeps crashing: journalctl -t felineos-lock" 2>/dev/null
+        sleep $(( fails < 5 ? fails : AGAIN )) 9>&-
+        ! gone || exit 0
+        logger -t felineos-lock -p user.warning -- "hypridle ended (exit code $rc), starting it again. It says why in a terminal: ${cmd[*]}"
+    done
+}
+
+# start-hyprland starts a crashed Hyprland again, but in safe mode: without
+# hyprland.lua, and the autostart in there never runs again. So nothing would lock
+# the screen any more, not even before a sleep; and one that was locked still is,
+# but without a lock screen to type the password in.
+# (systemd runs this at every start of a Hyprland; after a login there's none in
+# safe mode. A loop, because it can crash again while this waits: then systemd
+# doesn't start a second one.)
+after_crash() {
+    local pid name state handled='' failed=0
+    while pid=$(pgrep -n -u "$UID" -f '^([^ ]*/)?Hyprland( .*)? --safe-mode( |$)') && [[ $pid != "$handled" ]]; do
+        name=$(timeout 2 hyprctl instances 2>/dev/null | awk -v pid="$pid" '
+            /^instance / { name = $2; sub(/:$/, "", name) }
+            $1 == "pid:" && $2 == pid { print name }')
+        state=''
+        [[ -z $name ]] || state=$(timeout 2 hyprctl -i "$name" locked 2>/dev/null)
+        # It has only just started: wait until it answers.
+        if [[ $state != true && $state != false ]] && (( SECONDS < 20 )); then
+            sleep 0.2
+            continue
+        fi
+        [[ -n $name ]] || { echo "felineos-idle: Hyprland (process $pid) isn't in 'hyprctl instances'" >&2; exit 1; }
+        end_leftovers
+        failed=0
+        run_in "$name" "felineos-idle start" || failed=1
+        # (no answer: better one lock screen too many)
+        [[ $state == false ]] || run_in "$name" "felineos-lock --plain" || failed=1
+        handled=$pid SECONDS=0
+    done
+    return "$failed"        # (then systemd tries again: neither starts a second one)
+}
+# End the felineos-idles and hypridles of Hyprlands that aren't there any more. They can
+# still work: the new one has the same display as the one that crashed, so a hypridle
+# that starts at the wrong moment ends up there, as a second one that does everything
+# again. (The scripts before their hypridles, and again until there's none: one may be
+# starting just now.)
+end_leftovers() {
+    local list pid name pids _
+    for _ in {1..20}; do
+        list=$(timeout 2 hyprctl instances 2>/dev/null) || return 0
+        pids=()
+        for pid in $(pgrep -u "$UID" -f '^([^ ]*/)?(sh -c |bash |env bash )?([^ ]*/)?felineos-idle start$'; pgrep -u "$UID" -x hypridle); do
+            name=$(tr '\0' '\n' 2>/dev/null <"/proc/$pid/environ" | sed -n 's/^HYPRLAND_INSTANCE_SIGNATURE=//p')
+            [[ -z $name || $list == *"instance $name:"* ]] || pids+=("$pid")
+        done
+        (( ${#pids[@]} )) || return 0
+        kill -KILL "${pids[@]}" 2>/dev/null
+        sleep 0.1
+    done
+}
+# Start program $2 from Hyprland $1. (Started from here, systemd would end it
+# together with this script.)
+run_in() {
+    local out
+    out=$(timeout 5 hyprctl -i "$1" dispatch "hl.dsp.exec_cmd(\"$2\")" 2>&1)
+    [[ $out == ok* ]] || { echo "felineos-idle: Hyprland $1 didn't start '$2': ${out:-no answer}" >&2; return 1; }
+}
+
+# While the screen is dimmed, this file has the brightness from before. It's never written
+# twice: the second time that would be the dark one, for good. (brightnessctl can save and
+# restore it too, but doesn't say so if that fails.)
+dimmed=${XDG_RUNTIME_DIR:-}/felineos-dimmed
+
+# (Both wait for each other: somebody can come back at this very moment.)
+dim() (
+    exec 8>"$dimmed.lock" && flock 8 || return
+    if [[ -s $dimmed ]]; then
+        brightnessctl -q set 10%
+    elif brightnessctl get >"$dimmed" && [[ -s $dimmed ]]; then
+        brightnessctl -q set 10% || rm -f -- "$dimmed"
+    fi      # (else it stays as it is: nothing could bring it back)
+)
+undim() (
+    exec 8>"$dimmed.lock" && flock 8 || return
+    [[ -s $dimmed ]] || return 0
+    brightnessctl -q set "$(<"$dimmed")" && rm -f -- "$dimmed"
+)
+
+screens() { hyprctl dispatch "hl.dsp.dpms({action = \"$1\"})"; }
+# This file exists while the screen is off because nobody's there.
+away=${XDG_RUNTIME_DIR:-}/felineos-away.${HYPRLAND_INSTANCE_SIGNATURE:-}
+
+# The screen comes on after a sleep, also after one that was cancelled. If nobody
+# comes, it would stay on, on battery too: hypridle turns it off only once.
+woke_up() {
+    screens on
+    sleep 60
+    [[ -e $away ]] || return 0
+    screens off
+    [[ -e $away ]] || screens on    # (somebody came back at this very moment)
+}
+
+case ${1:-} in
+    start)       start ;;
+    after-crash) after_crash ;;
+    dim)         dim ;;
+    undim)       undim ;;
+    screen-off)  : >"$away"; screens off ;;
+    screen-on)   rm -f -- "$away"; screens on ;;
+    woke-up)     woke_up ;;
+    *)           echo "usage: felineos-idle start|after-crash|dim|undim|screen-off|screen-on|woke-up" >&2; exit 1 ;;
+esac

@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# felineos-screenshot: take a screenshot, save it and copy it to the clipboard.
+#
+# Shots are saved in Pictures/Screenshots (Screenshot_YYYY-MM-DD_HH-MM-SS.png)
+# and copied, ready to paste. A notification shows the shot: click it to open
+# the picture, or "Show in folder".
+#
+# Usage:
+#   felineos-screenshot area     drag over the part to keep (Esc: no shot)   Print
+#                                (does nothing while a selection is already open)
+#   felineos-screenshot screen   the whole screen the mouse/focus is on       Shift+Print
+#   felineos-screenshot window   the active window                            Super+Shift+Print
+#                                (Alt+Print too, on keyboards where the kernel lets it through)
+set -uo pipefail
+
+tmp=""     # the shot before it gets its name (removed on exit)
+work=""    # private folder for error messages (removed on exit)
+
+notify() { notify-send -a Screenshot "$@" 2>/dev/null || true; }
+fail()   { notify -u critical "$@"; exit 1; }
+
+# The first line of a saved error message (FILE), or DEFAULT when there's none.
+errmsg() {
+    local line=""
+    [[ -r $1 ]] && IFS= read -r line <"$1"
+    printf '%s\n' "${line:-$2}"
+}
+
+# Where shots go: the Pictures folder (xdg-user-dirs, may be translated or
+# moved), or ~/Pictures when it isn't set (xdg-user-dir then answers $HOME).
+shot_dir() {
+    local pics=""
+    command -v xdg-user-dir >/dev/null && pics=$(xdg-user-dir PICTURES 2>/dev/null)
+    pics=${pics%/}
+    if [[ -z $pics || $pics == "${HOME%/}" ]]; then pics=$HOME/Pictures; fi
+    echo "$pics/Screenshots"
+}
+
+# The grim arguments for MODE, one per line; nothing (exit 0) when there's
+# nothing to take (area cancelled, no active window). Exit 1 (after telling
+# the user) when the shot can't be taken.
+target() {
+    local geom name win rc
+    case $1 in
+        area)
+            # One selection at a time: a second Print would open another on
+            # top. The kernel drops the lock when the last process holding it
+            # is gone, so a crash can't leave it stuck. slurp may hold it (the
+            # selection is open as long as slurp runs), nothing after it does.
+            # (no lock file: better two selections than no screenshots)
+            if { exec 9>"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/felineos-screenshot.lock"; } 2>/dev/null; then
+                flock -n -E 75 9
+                [[ $? == 75 ]] && return 0
+            fi
+            # slurp exits 1 both on Esc / a right click and on a real error
+            # (no Wayland connection, a crash...): only its "selection
+            # cancelled" message means the user changed their mind.
+            geom=$(slurp 2>"$work/slurp.err"); rc=$?
+            { exec 9>&-; } 2>/dev/null
+            if (( rc != 0 )); then
+                grep -q 'selection cancelled' "$work/slurp.err" 2>/dev/null && return 0
+                notify -u critical "Screenshot failed" "slurp: $(errmsg "$work/slurp.err" "couldn't select an area")"
+                return 1
+            fi
+            [[ -n $geom ]] && printf '%s\n' -g "$geom"
+            ;;
+        screen)
+            name=$(hyprctl monitors -j 2>/dev/null | jq -r 'map(select(.focused))[0].name // empty' 2>/dev/null)
+            # Unknown monitor: no arguments, so grim takes every screen.
+            [[ -n $name ]] && printf '%s\n' -o "$name"
+            ;;
+        window)
+            # (no active window: hyprctl answers {}; no answer is an error)
+            if ! win=$(hyprctl activewindow -j 2>"$work/window.err") || [[ -z $win ]]; then
+                notify -u critical "Screenshot failed" "hyprctl: $(errmsg "$work/window.err" "${win:-no answer}")"
+                return 1
+            fi
+            if ! geom=$(jq -r 'if (.at | type) == "array" and (.size | type) == "array"
+                       then "\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])" else empty end' <<<"$win" 2>"$work/window.err"); then
+                notify -u critical "Screenshot failed" "$(errmsg "$work/window.err" "jq couldn't read the window's position")"
+                return 1
+            fi
+            if [[ -z $geom ]]; then
+                notify "No window to take" "Click a window first, then press Super+Shift+Print."
+                return 0
+            fi
+            printf '%s\n' -g "$geom"
+            ;;
+    esac
+    return 0
+}
+
+take() {
+    local mode=$1 dir err name file n out shown saved=""
+    local -a args=()
+
+    # Nothing is ever left behind, whatever happens next.
+    trap 'rm -f -- ${tmp:+"$tmp"}; rm -rf -- ${work:+"$work"}' EXIT
+    trap 'exit 1' INT TERM HUP
+    work=$(mktemp -d 2>/dev/null) || fail "Screenshot failed" "Couldn't create a temporary folder"
+
+    out=$(target "$mode") || exit 1
+    [[ -n $out ]] && mapfile -t args <<<"$out"
+    if (( ${#args[@]} == 0 )) && [[ $mode != screen ]]; then exit 0; fi
+
+    dir=$(shot_dir)
+    mkdir -p -- "$dir" || fail "Screenshot not saved" "Couldn't create the folder $dir"
+    tmp=$(mktemp -p "$dir" .Screenshot.XXXXXX.png 2>/dev/null) ||
+        fail "Screenshot not saved" "Couldn't write to $dir"
+    # mktemp makes it private (0600); a picture gets the usual umask mode
+    # (0644). Not fatal: on vfat/exFAT the mode comes from the mount options.
+    chmod "$(printf '%o' $((0666 & ~8#$(umask))))" "$tmp" 2>/dev/null
+
+    if ! err=$(grim "${args[@]}" "$tmp" 2>&1 >/dev/null) || [[ ! -s $tmp ]]; then
+        fail "Screenshot failed" "grim: ${err:-no picture}"
+    fi
+
+    # A unique name that never overwrites anything (also not a shot taken at
+    # the same second): ln fails when the name is taken. Only a taken name
+    # moves on to the next one; ln failing for another reason (vfat/exFAT have
+    # no hard links) falls back to a move that doesn't overwrite either.
+    name=Screenshot_$(date +%Y-%m-%d_%H-%M-%S)
+    for (( n = 1; n <= 999; n++ )); do
+        file=$dir/$name.png
+        (( n > 1 )) && file=$dir/$name-$n.png
+        if ln -- "$tmp" "$file" 2>"$work/save.err"; then
+            rm -f -- "$tmp"
+            saved=1; break
+        fi
+        [[ -e $file || -L $file ]] && continue
+        # (mv -n's exit status when it skips differs between coreutils
+        # versions: whether the temp file is gone tells what happened)
+        mv -n -- "$tmp" "$file" 2>"$work/save.err"
+        if [[ ! -e $tmp ]]; then saved=1; break; fi
+        [[ -e $file || -L $file ]] && continue
+        fail "Screenshot not saved" "$(errmsg "$work/save.err" "Couldn't save in $dir")"
+    done
+    [[ -n $saved ]] || fail "Screenshot not saved" "No free file name in $dir"
+
+    shown=${file#"${HOME%/}"/}
+    # wl-copy forks a clipboard server that lives until something else is
+    # copied: it must not hold a pipe of ours (a $(...) would wait for it), so
+    # its messages go to a file and only its exit status is checked.
+    if ! wl-copy --type image/png <"$file" >/dev/null 2>"$work/copy.err"; then
+        notify -u critical -i "$file" "Screenshot saved, but not copied" "wl-copy: $(errmsg "$work/copy.err" failed). Saved as $shown"
+        exit 1
+    fi
+
+    # The notification waits for a click in the background, so the key returns at once.
+    setsid -f bash -c '
+        case $(notify-send -a Screenshot -i "$1" "Screenshot saved" "Copied to the clipboard. $3" \
+                   -A default=Open -A folder="Show in folder" --wait 2>/dev/null) in
+            default) xdg-open "$1" ;;
+            folder)  xdg-open "$2" ;;
+        esac' felineos-screenshot "$file" "$dir" "$shown" </dev/null >/dev/null 2>&1
+}
+
+case ${1:-} in
+    area|screen|window) take "$1" ;;
+    -h|--help|help) sed -n '2,/^set -uo/{/^set -uo/d;s/^# \{0,1\}//;p}' "$0" ;;
+    "") echo "usage: felineos-screenshot area|screen|window (see: felineos-screenshot --help)" >&2; exit 1 ;;
+    *)  echo "felineos-screenshot: unknown command '$1' (see: felineos-screenshot --help)" >&2; exit 1 ;;
+esac

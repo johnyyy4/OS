@@ -9,3 +9,13 @@
 
 # Secrets (VM passwords etc.)
 *.pass
+*.key
+*.gpg
+*.nmconnection
+.env
+id_rsa
+id_ed25519
+
+# Logs, local tools
+*.log
+/.claude/

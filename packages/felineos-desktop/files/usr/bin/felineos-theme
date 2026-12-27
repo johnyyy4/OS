@@ -10,6 +10,10 @@
 #     (Hyprland and the felineOS wrappers look there first, fuzzel finds it via
 #     XDG_CONFIG_DIRS, kitty includes it)
 # A user's own config in ~/.config/<app> still wins over both.
+# GTK and MangoHud only read their own folders, so the theme's files for them
+# are copied to ~/.config/gtk-3.0/gtk.css, ~/.config/gtk-4.0/gtk.css and
+# ~/.config/MangoHud/MangoHud.conf, but only while that file is missing or
+# still starts with the felineOS-managed line: delete the line and the file is yours.
 #
 # Usage:
 #   felineos-theme                  pick a theme from a menu (Settings > Colors)
@@ -22,8 +26,11 @@
 #   felineos-theme from-color HEX   make a theme around one color, e.g. ff8c42
 #   felineos-theme reset            back to the default theme
 #   felineos-theme refresh          render the theme again if a felineOS update changed
-#                                   the templates (run at login by felineos-waybar/-mako)
-#   felineos-theme path REL         print the config file in use, e.g. waybar/style.css
+#                                   the templates, and update the GTK/MangoHud copies
+#                                   (run at login by felineos-waybar/-mako/-island/-panel)
+#   felineos-theme path REL [SECONDS]   print the config file in use, e.g. waybar/style.css
+#                                   (waits while a theme change is being written,
+#                                   at most SECONDS: 10)
 #   felineos-theme render PALETTE OUTDIR   fill the templates (used by the package build)
 set -euo pipefail
 
@@ -32,9 +39,65 @@ TEMPLATES=${FELINEOS_THEME_TEMPLATES:-/usr/share/felineos/theme-templates}
 DEFAULT_DIR=/usr/share/felineos/config
 USER_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/theme
 GENERATED=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/generated.palette
+CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+# Theme files copied into apps' own folders: TEMPLATE:DESTINATION (in CONFIG_HOME).
+MANAGED=(mangohud/MangoHud.conf:MangoHud/MangoHud.conf gtk-3.0/gtk.css:gtk-3.0/gtk.css gtk-4.0/gtk.css:gtk-4.0/gtk.css)
+MANAGED_MARK=felineOS-managed
+# mako's config, as felineos-mako gives it: a link to the theme's.
+MAKO_LINK=${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/felineos-mako.conf}
 KEYS=(name base surface muted text subtext accent accent2 urgent shadow gtk_accent)
 
-die() { echo "felineos-theme: $*" >&2; exit 1; }
+# $* without control characters: a file name (or a shared palette) could hold
+# escape sequences for the terminal. (C2 80-9F: the same ones in UTF-8.)
+printable() {
+    local LC_ALL=C s=$*
+    s=${s//$'\xc2'[$'\x80'-$'\x9f']/?}
+    printf '%s\n' "${s//[[:cntrl:]]/?}"
+}
+
+# Messages also go to the journal when there's no terminal to show them (the
+# panel, the welcome window and the launchers at login run this).
+warn() {
+    local msg
+    msg=$(printable "$@")
+    echo "felineos-theme: $msg" >&2
+    if [[ ! -t 2 ]] && command -v logger >/dev/null; then
+        logger -t felineos-theme -p user.warning -- "$msg" 2>/dev/null || true
+    fi
+}
+# The message as a notification, if there's no terminal to show it. (Not stdin:
+# that's the login's tty for everything Hyprland starts.)
+notify() {
+    if [[ -t 2 ]] || ! command -v notify-send >/dev/null; then return 0; fi
+    local msg
+    msg=$(printable "$@")
+    msg=${msg//&/"&amp;"}; msg=${msg//</"&lt;"}    # (notifications can hold markup)
+    timeout 5 notify-send -a felineOS -- "Colors" "${msg^}" </dev/null >/dev/null 2>&1 9>&- || true
+}
+# USER_CHOICE: somebody picked these colors and must hear that it didn't work.
+USER_CHOICE=0
+die() {
+    warn "$@"
+    (( ! USER_CHOICE )) || notify "$@"
+    exit 1
+}
+
+# Temporary files and folders, removed however this script ends (also when it
+# is stopped), so a failed theme change leaves nothing behind.
+TMPS=()
+cleanup() { (( ${#TMPS[@]} == 0 )) || rm -rf -- "${TMPS[@]}" 2>/dev/null || true; }
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Set TMP to a free name next to $1. It's in TMPS before anything is made there,
+# so a signal can't come in between.
+new_tmp() {
+    TMP=$1.tmp$$
+    TMPS+=("$TMP")
+    rm -rf -- "$TMP"    # left by a killed one with the same pid
+}
 
 # Print a palette's KEY=VALUE lines, reading it as plain data: a palette is
 # never run as a script (people share palettes, and a file name or a shared
@@ -54,6 +117,22 @@ palette_name() {
     palette_values "$1" 2>/dev/null | sed -n 's/^name=//p' | tail -n 1
 }
 
+# A theme's name ends up in the comments of every theme file, where a "*/" would
+# end the comment: only letters, digits and harmless signs. (C.UTF-8: the same
+# answer in every locale.)
+good_name() {
+    local LC_ALL=C.UTF-8 re="^[[:alnum:] #&'()+,.:_!-]{1,60}$"
+    [[ $1 =~ $re && $1 == *[[:alnum:]]* ]]
+}
+
+# $1 with everything else left out (an emoji, a slash), at most 60 characters.
+clean_name() {
+    local LC_ALL=C.UTF-8 name=$1 bad="[^[:alnum:] #&'()+,.:_!-]"
+    name=${name//$bad/}
+    name=${name#"${name%%[! ]*}"}; name=${name:0:60}
+    printf '%s\n' "${name%"${name##*[! ]}"}"
+}
+
 # Load a palette into the P associative array, checking every key.
 declare -A P
 load_palette() {
@@ -64,9 +143,13 @@ load_palette() {
     while IFS='=' read -r key value; do
         [[ " ${KEYS[*]} " == *" $key "* ]] && P[$key]=$value
     done <<<"$values"
+    P[name]=$(clean_name "${P[name]:-}")
+    # Nothing left (only an emoji): the file's name.
+    [[ -n ${P[name]} ]] || P[name]=$(clean_name "$(basename "$file" .palette)")
     for key in "${KEYS[@]}"; do
         case $key in
-            name)       [[ -n ${P[name]:-} && ${P[name]} != *[\"\\]* && ${P[name]} != *[[:cntrl:]]* ]] || die "$file: bad name" ;;
+            name)       good_name "${P[name]:-}" \
+                            || die "$file: name= is missing or has no letters or digits" ;;
             gtk_accent) [[ ${P[gtk_accent]:-} =~ ^(blue|teal|green|yellow|orange|red|pink|purple|slate)$ ]] \
                             || die "$file: gtk_accent must be blue, teal, green, yellow, orange, red, pink, purple or slate" ;;
             *)          [[ ${P[$key]:-} =~ ^[0-9a-fA-F]{6}$ ]] || die "$file: $key must be 6 hex digits (RRGGBB), got '${P[$key]:-}'" ;;
@@ -75,20 +158,27 @@ load_palette() {
 }
 
 # Fill every template with the loaded palette, writing into $1 (same layout).
+# Returns 1 on any failure (each step is checked: callers use it in an `if`,
+# where set -e doesn't apply).
 render() {
-    local out=$1 tpl rel text key
-    [[ -d $TEMPLATES ]] || die "no templates in $TEMPLATES"
-    while IFS= read -r -d '' tpl; do
+    local out=$1 tpl rel text key tpls
+    [[ -d $TEMPLATES ]] || { warn "no templates in $TEMPLATES"; return 1; }
+    mapfile -d '' tpls < <(find "$TEMPLATES" -type f -print0)
+    wait "$!" || { warn "can't read all of $TEMPLATES"; return 1; }
+    (( ${#tpls[@]} )) || { warn "no templates in $TEMPLATES"; return 1; }
+    for tpl in "${tpls[@]}"; do
         rel=${tpl#"$TEMPLATES"/}
-        text=$(<"$tpl")
+        text=$(<"$tpl") || { warn "can't read $tpl"; return 1; }
         # Quoted replacement: bash 5.2 would turn an unquoted "&" (e.g. a theme
         # called "Cats & Dogs") into the matched placeholder.
         for key in "${KEYS[@]}"; do text=${text//"{{$key}}"/"${P[$key]}"}; done
-        [[ $text != *'{{'*'}}'* ]] || die "$rel: unknown {{placeholder}} left"
-        mkdir -p "$out/$(dirname "$rel")"
-        printf '%s\n' "$text" > "$out/$rel.tmp"
-        mv "$out/$rel.tmp" "$out/$rel"
-    done < <(find "$TEMPLATES" -type f -print0)
+        [[ $text != *'{{'*'}}'* ]] || { warn "$rel: unknown {{placeholder}} left"; return 1; }
+        if ! mkdir -p "$out/$(dirname "$rel")" || ! printf '%s\n' "$text" > "$out/$rel.tmp" ||
+            ! mv -f -- "$out/$rel.tmp" "$out/$rel"; then
+            warn "can't write $out/$rel"
+            return 1
+        fi
+    done
 }
 
 palette_for() {
@@ -102,32 +192,86 @@ current() {
     if [[ -f $USER_DIR/current ]]; then cat "$USER_DIR/current"; else echo Forest; fi
 }
 
-# Restart/reload whatever is running so the new colors show right away.
+# The command line of a felineOS launcher at every step of its start:
+# Hyprland's "sh -c NAME", then "env bash /usr/bin/NAME", then the script
+# itself, "bash /usr/bin/NAME". $1: NAME and its arguments, as a regex.
+launcher_re() { printf '^([^ ]*/)?(sh -c |bash |env bash )?([^ ]*/)?%s$' "$1"; }
+
+# for_each_app COMMAND: run COMMAND for each app that is restarted after a theme
+# change, with: its launcher, the launcher as a regex, and the pgrep/pkill
+# options that find the app itself. (Arguments stop at ; & |: "sh -c
+# 'felineos-mako & more'" is somebody's own script, maybe the one calling us.)
+for_each_app() {
+    "$1" felineos-waybar 'felineos-waybar( [^;&|]*)?' -x waybar
+    "$1" felineos-mako 'felineos-mako( [^;&|]*)?' -x mako
+    "$1" felineos-island felineos-island -f '^qs -p .*/felineos/island/shell\.qml$'
+    "$1" 'felineos-panel start' 'felineos-panel start' -f '^qs -p .*/felineos/panel/shell\.qml$'
+}
+
+# Remember the apps running, or being started, before the theme's files change:
+# a launcher that looked the files up already may start its app after they're
+# gone, and the app would have quit by the time of restart_app. Launchers are
+# searched first: one that becomes the app in between is then found as the app.
+# (One too new to be found has yet to look up the files: it waits for the lock
+# and gets the new ones.) Only this user's programs: others may be logged in too.
+declare -A RUNNING=()
+note_app() {
+    local cmd=$1 re=$2 me
+    shift 2
+    me=$(id -u)
+    if pgrep -u "$me" -f "$(launcher_re "$re")" >/dev/null || pgrep -u "$me" "$@" >/dev/null; then
+        RUNNING[$cmd]=1
+    fi
+}
+
+# Let mako read the new config without a restart: a notification sent while it's
+# down makes D-Bus start it with its stock look. Returns 1 if it has to be
+# restarted: it isn't up yet, or it wasn't started by felineos-mako.
+reload_mako() {
+    local pid args bus=(timeout 5 busctl --user --auto-start=no call)
+    ! pgrep -u "$(id -u)" -f "$(launcher_re 'felineos-mako( [^;&|]*)?')" >/dev/null || return 1
+    pid=$("${bus[@]}" org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+        GetConnectionUnixProcessID s org.freedesktop.Notifications 2>/dev/null) || return 1
+    { mapfile -d '' args < "/proc/${pid#u }/cmdline"; } 2>/dev/null || return 1
+    if [[ -n $MAKO_LINK && ${args[1]:-} == --config && ${args[2]:-} == "$MAKO_LINK" ]]; then
+        ln -sfn -- "$(theme_path mako/config)" "$MAKO_LINK" 2>/dev/null &&
+            "${bus[@]}" org.freedesktop.Notifications /fr/emersion/Mako fr.emersion.Mako Reload >/dev/null 2>&1
+    else
+        # The user's own config has nothing from the theme.
+        [[ -f $CONFIG_HOME/mako/config ]]
+    fi
+}
+
+# Stop the app and any launcher of it, and start it again if either was there.
+restart_app() {
+    local cmd=$1 re=$2 found=${RUNNING[$1]:-0} me
+    if [[ $cmd == felineos-mako ]] && reload_mako; then return 0; fi
+    shift 2
+    me=$(id -u)
+    pkill -u "$me" -f "$(launcher_re "$re")" && found=1
+    pkill -u "$me" "$@" && found=1
+    (( found )) || return 0
+    timeout 5 hyprctl dispatch "hl.dsp.exec_cmd(\"$cmd\")" >/dev/null 2>&1 || warn "couldn't start $cmd again"
+}
+
+# Restart/reload whatever is running so the new colors show right away. The
+# caller holds the lock: a launcher started here looks up the theme's files
+# once this change is done. (timeout: a hung Hyprland mustn't keep the lock.)
 reload_apps() {
-    [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] || return 0
-    hyprctl reload >/dev/null 2>&1 || true
-    local me
-    me=$(id -u)   # only this user's programs (others may be logged in too)
-    if pgrep -x -u "$me" waybar >/dev/null; then
-        pkill -x -u "$me" waybar || true
-        hyprctl dispatch 'hl.dsp.exec_cmd("felineos-waybar")' >/dev/null 2>&1 || true
+    if [[ -z ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then
+        if pgrep -x -u "$(id -u)" Hyprland >/dev/null; then
+            echo "The theme is saved, but this isn't a terminal on your desktop: what's running there keeps the old colors until you log in again."
+        fi
+        return 0
     fi
-    if pgrep -x -u "$me" mako >/dev/null; then
-        pkill -x -u "$me" mako || true
-        hyprctl dispatch 'hl.dsp.exec_cmd("felineos-mako")' >/dev/null 2>&1 || true
-    fi
-    if pgrep -u "$me" -f '^qs -p [^ ]*/felineos/island/shell\.qml$' >/dev/null; then
-        hyprctl dispatch 'hl.dsp.exec_cmd("felineos-island")' >/dev/null 2>&1 || true
-    fi
-    if pgrep -u "$me" -f '^qs -p [^ ]*/felineos/panel/shell\.qml$' >/dev/null; then
-        hyprctl dispatch 'hl.dsp.exec_cmd("felineos-panel start")' >/dev/null 2>&1 || true
-    fi
-    pkill -USR1 -x -u "$me" kitty 2>/dev/null || true    # kitty re-reads its config
+    timeout 5 hyprctl reload >/dev/null 2>&1 || true
+    for_each_app restart_app
+    pkill -USR1 -x -u "$(id -u)" kitty 2>/dev/null || true    # kitty re-reads its config
 }
 
 set_gtk_accent() {
     command -v gsettings >/dev/null || return 0
-    gsettings set org.gnome.desktop.interface accent-color "$1" 2>/dev/null || true
+    timeout 5 gsettings set org.gnome.desktop.interface accent-color "$1" 2>/dev/null || true
 }
 
 # Turn matugen's JSON (a Material You scheme, dark) into a felineOS palette.
@@ -167,15 +311,28 @@ def gtk_accent:
 
 # generate NAME SOURCE-DESCRIPTION SCHEME matugen-args...: write $GENERATED and use it.
 generate() {
-    local name=$1 source=$2 scheme=$3 json
+    local name=$1 source=$2 scheme=$3 json tmp now
     shift 3
     command -v matugen >/dev/null || die "matugen is not installed"
-    json=$(matugen "$@" --type "$scheme" --mode dark --dry-run --json hex 2>/dev/null) \
-        || die "matugen couldn't make colors from $source"
-    mkdir -p "$(dirname "$GENERATED")"
-    jq -r --arg name "$name" --arg source "$source" --arg scheme "$scheme" "$MATUGEN_TO_PALETTE" <<<"$json" > "$GENERATED.tmp" \
-        || die "couldn't read matugen's colors"
-    mv "$GENERATED.tmp" "$GENERATED"
+    # Not under the lock: a big picture takes a while, and the launchers wait for it.
+    json=$(timeout 30 matugen "$@" --type "$scheme" --mode dark --dry-run --json hex 2>/dev/null) || json=
+    lock    # already here: another color picked meanwhile must not mix with this one
+    skip_if_outdated
+    [[ -n $json ]] || die "matugen couldn't make colors from $source"
+    if [[ $name == Wallpaper ]]; then
+        # Another wallpaper meanwhile: its colors.
+        for _ in 1 2 3; do
+            now=$(felineos-wallpaper path)
+            [[ $now != "$source" ]] || break
+            source=$now
+            json=$(timeout 5 matugen image "$source" --prefer saturation --type "$scheme" --mode dark --dry-run --json hex 2>/dev/null) \
+                || die "matugen couldn't make colors from $source"
+        done
+    fi
+    new_tmp "$GENERATED"; tmp=$TMP
+    jq -r --arg name "$name" --arg source "$source" --arg scheme "$scheme" "$MATUGEN_TO_PALETTE" <<<"$json" > "$tmp" \
+        || die "couldn't turn matugen's colors into $GENERATED"
+    mv -f -- "$tmp" "$GENERATED" || die "can't write $GENERATED"
     cmd_set "$GENERATED"
 }
 
@@ -227,11 +384,75 @@ accent_now() {
     else palette_values "$THEMES/forest.palette" | sed -n 's/^accent=//p'; fi   # the default theme
 }
 
-# One theme change at a time (felineos-waybar and -mako both refresh at login).
+# One theme change at a time (the launchers all refresh at login), and nobody
+# looking up a theme file while it changes (read_lock). $1: how many seconds to
+# wait for another one. Kept until this script ends.
+LOCKED=0
 lock() {
-    mkdir -p "$(dirname "$USER_DIR")"
-    exec 9>"$(dirname "$USER_DIR")/.theme.lock"
-    flock 9
+    local dir
+    (( ! LOCKED )) || return 0
+    dir=$(dirname "$USER_DIR")
+    mkdir -p "$dir" || die "can't create $dir"
+    { exec 9>"$dir/.theme.lock"; } 2>/dev/null || die "can't open $dir/.theme.lock"
+    flock -w "${1:-30}" 9 || die "another theme change is still running"
+    LOCKED=1
+}
+
+# The last choice wins. A choice may take a while to come to its turn (matugen
+# first makes its colors, others hold the lock), so each has the time it was made:
+# hundredths of a second since boot (a clock that's set back can't upset that).
+# The time of the choice in use is in .theme.asked, with the boot it belongs to.
+ASKED=0
+asked_now() {
+    local up=0 _
+    read -r up _ </proc/uptime || true
+    ASKED=$((10#${up/./}))
+}
+# When this script was started, for a choice made with that: field 22 of its stat
+# (the same unit). Better than asked_now, which a busy PC may get to late.
+asked_at_start() {
+    local stat=''
+    read -r stat < "/proc/$$/stat" || true
+    read -r -a stat <<<"${stat##*) }"    # after the name, which may hold spaces
+    if [[ ${stat[19]:-} =~ ^[0-9]+$ ]]; then ASKED=${stat[19]}; else asked_now; fi
+}
+boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || true; }
+
+# End quietly, with the lock held, if a later choice is in use already.
+FOLLOW=0
+skip_if_outdated() {
+    local boot='' asked=''
+    { read -r boot asked < "$(dirname "$USER_DIR")/.theme.asked"; } 2>/dev/null || true
+    if [[ $boot == "$(boot_id)" && $asked =~ ^[0-9]{1,15}$ ]] && (( 10#$asked > ASKED )); then
+        echo "Another theme was picked meanwhile: that one stays."
+        exit 0
+    fi
+    # Following the wallpaper isn't a choice of its own: any theme picked wins.
+    if (( FOLLOW )) && [[ $(current) != Wallpaper ]]; then exit 0; fi
+}
+
+# This choice is in use now.
+remember_choice() {
+    (( ! FOLLOW )) || return 0
+    { echo "$(boot_id) $ASKED" > "$(dirname "$USER_DIR")/.theme.asked"; } 2>/dev/null || true
+}
+
+# `path` waits for a theme change being written, so a launcher never gets a
+# file that is about to go (theme changes then restart launchers that are
+# starting). Best effort: without a lock it answers anyway, and a hung theme
+# change can't keep the bar from starting. $1: how many seconds to wait (the
+# launchers: what's left of 9 after their refresh; SECONDS may be 1 behind).
+read_lock() {
+    local dir
+    dir=$(dirname "$USER_DIR")
+    [[ -d $dir ]] || return 0
+    { exec 9>>"$dir/.theme.lock"; } 2>/dev/null || return 0
+    flock -s -w "$(( $1 > 0 ? $1 : 0 ))" 9 || true
+}
+
+# The config file in use for REL: the user's theme, else the default.
+theme_path() {
+    if [[ -f $USER_DIR/$1 ]]; then echo "$USER_DIR/$1"; else echo "$DEFAULT_DIR/$1"; fi
 }
 
 # A fingerprint of the templates. The user's theme is rendered once, when it's
@@ -241,18 +462,70 @@ templates_stamp() {
     find "$TEMPLATES" -type f -print0 | sort -z | xargs -0 cat | md5sum | cut -d' ' -f1
 }
 
+# Drop $1 from TMPS: it holds something that must be kept.
+keep_tmp() {
+    local t keep=()
+    for t in "${TMPS[@]}"; do [[ $t == "$1" ]] || keep+=("$t"); done
+    TMPS=("${keep[@]}")
+}
+
+# From here on a theme change is carried through: stopped halfway, it would
+# leave the bar stopped, or running with files that are gone.
+no_way_back() { trap '' HUP INT TERM; }
+
+# Put the rendered folder $1 in place of the user's theme (a folder, or a link
+# to one: then only the link goes). Readers (Hyprland, the launchers) see the
+# old theme or the new one; if it fails, the old theme stays.
+install_theme() {
+    local new=$1 old
+    no_way_back
+    if [[ ! -e $USER_DIR && ! -L $USER_DIR ]]; then
+        mv -T -- "$new" "$USER_DIR"
+        return
+    fi
+    # Both swapped in one step (renameat2 RENAME_EXCHANGE)...
+    if mv --exchange -T -- "$new" "$USER_DIR" 2>/dev/null; then
+        rm -rf -- "$new" || true    # now the old theme; the exit cleanup tries again
+        return 0
+    fi
+    # ... or, where the filesystem can't, two renames, putting the old one back
+    # if the second fails.
+    new_tmp "$(dirname "$USER_DIR")/.theme-old"; old=$TMP
+    mv -T -- "$USER_DIR" "$old" || return 1
+    if ! mv -T -- "$new" "$USER_DIR"; then
+        if ! mv -T -- "$old" "$USER_DIR"; then
+            keep_tmp "$old"
+            warn "your previous theme is in $old"
+        fi
+        return 1
+    fi
+    rm -rf -- "$old" || true
+}
+
 # Render PALETTE into the user's theme folder, replacing it in one step.
+# Returns 1 (the old theme kept) on failure.
 write_theme() {
     local palette=$1 tmp
     load_palette "$palette"
-    tmp=$(mktemp -d "$(dirname "$USER_DIR")/.theme.XXXXXX")
-    render "$tmp"
-    printf '%s\n' "${P[name]}" > "$tmp/current"
-    printf '%s\n' "${P[accent]}" > "$tmp/accent"
-    cp "$palette" "$tmp/palette"            # kept, to render it again after updates
-    templates_stamp > "$tmp/templates.stamp"
-    rm -rf "$USER_DIR"
-    mv "$tmp" "$USER_DIR"
+    new_tmp "$(dirname "$USER_DIR")/.theme-new"; tmp=$TMP
+    mkdir -m 700 -- "$tmp" &&
+        render "$tmp" &&
+        printf '%s\n' "${P[name]}" > "$tmp/current" &&
+        printf '%s\n' "${P[accent]}" > "$tmp/accent" &&
+        cp -- "$palette" "$tmp/palette" &&        # kept, to render it again after updates
+        templates_stamp > "$tmp/templates.stamp" &&
+        install_theme "$tmp"
+}
+
+# Back to the default: the user's theme folder goes in one step (a rename),
+# so a reader sees the whole theme or none of it.
+remove_user_theme() {
+    local trash
+    no_way_back
+    [[ -e $USER_DIR || -L $USER_DIR ]] || return 0
+    new_tmp "$(dirname "$USER_DIR")/.theme-old"; trash=$TMP
+    mv -T -- "$USER_DIR" "$trash" || return 1
+    rm -rf -- "$trash" || true    # the exit cleanup tries again
 }
 
 # The palette the user's theme was made from.
@@ -271,36 +544,153 @@ saved_palette() {
     return 1
 }
 
-cmd_refresh() {
-    [[ -f $USER_DIR/current ]] || return 0    # default theme: the package renders it
-    lock
-    [[ -f $USER_DIR/templates.stamp && $(<"$USER_DIR/templates.stamp") == "$(templates_stamp)" ]] && return 0
-    local palette
-    palette=$(saved_palette) || return 0      # not found (a palette file that's gone): keep it as is
-    write_theme "$palette"
-    # Hyprland read its colors at login, before this ran.
-    if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then hyprctl reload >/dev/null 2>&1 || true; fi
-    pkill -USR1 -x -u "$(id -u)" kitty 2>/dev/null || true
+# Write TEXT to DEST, but only if DEST is missing or is a plain file whose
+# first line carries the felineOS-managed mark: anything else is the user's
+# own (their file, a symlink or a linked folder from their dotfiles) and is
+# never touched. Returns 1 only when writing failed.
+place_managed() {
+    local dest=$1 text=$2 dir first='' tmp
+    dir=$(dirname "$dest")
+    [[ -L $dir || ( -e $dir && ! -d $dir ) ]] && return 0
+    if [[ -L $dest ]]; then
+        # nwg-look (Settings > Appearance) links GTK 4's file to felineOS's own
+        # GTK theme when you click Apply. Another theme's link is your choice.
+        [[ $(readlink -- "$dest") == /usr/share/themes/adw-gtk3*/gtk-4.0/gtk.css ]] || return 0
+    elif [[ -e $dest ]]; then
+        [[ -f $dest ]] || return 0
+        { IFS= read -r first || [[ -n $first ]]; } 2>/dev/null < "$dest" || return 0   # unreadable or empty
+        [[ $first == *"$MANAGED_MARK"* ]] || return 0
+        [[ $(<"$dest") == "$text" ]] && return 0      # already up to date
+    fi
+    mkdir -p "$dir" || return 1
+    new_tmp "$dest"; tmp=$TMP
+    if ! printf '%s\n' "$text" > "$tmp" || ! mv -fT -- "$tmp" "$dest"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+}
+
+# The palettes are all dark: a GTK set to light gets an empty managed file
+# instead (the mark only), so it never shows dark colors. Light is anything but
+# prefer-dark ("default" is light in libadwaita); without gsettings it's
+# felineOS's own default, dark.
+gtk_is_light() {
+    local scheme
+    command -v gsettings >/dev/null || return 1
+    scheme=$(timeout 5 gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null) || return 1
+    [[ $scheme != "'prefer-dark'" ]]
+}
+
+# Tell the user when the theme couldn't be copied for GTK/MangoHud
+# (PLACE_FAILED), as nothing shows the warnings at login or from the panel. Only
+# once for the same failure, not at every login: it's remembered next to the
+# theme, or until logout if the disk is full.
+report_place_failures() {
+    local list f told=''
+    local files=("$(dirname "$USER_DIR")/.place-failures" ${XDG_RUNTIME_DIR:+"$XDG_RUNTIME_DIR/felineos-place-failures"})
+    if (( ${#PLACE_FAILED[@]} == 0 )); then rm -f -- "${files[@]}" 2>/dev/null || true; return 0; fi
+    list=$(printf '%s\n' "${PLACE_FAILED[@]}")
+    for f in "${files[@]}"; do
+        if [[ -f $f && -r $f && $(<"$f") == "$list" ]]; then return 0; fi
+    done
+    command -v notify-send >/dev/null || return 0
+    [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} || -S ${XDG_RUNTIME_DIR:-}/bus ]] || return 0
+    for f in "${files[@]}"; do
+        if { printf '%s\n' "$list" > "$f"; } 2>/dev/null; then told=$f; break; fi
+    done
+    # In the background, without the lock: at login and after a theme change mako
+    # is only just starting (and needs the lock for that). Wait for it:
+    # notify-send would make D-Bus start it with its stock config instead. If it
+    # never comes, tell next time.
+    (
+        exec 9>&-
+        for _ in {1..30}; do
+            sleep 1
+            [[ $(timeout 5 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+                NameHasOwner s org.freedesktop.Notifications) == "b true" ]] || continue
+            # (--expire-time=0: at login nobody may be looking yet, so it stays)
+            timeout 5 notify-send -a felineOS --expire-time=0 "Colors" \
+                "Couldn't update the theme for GTK/MangoHud: ${list//$'\n'/, }" && exit 0
+        done
+        [[ -z $told ]] || rm -f -- "$told"
+    ) </dev/null >/dev/null 2>&1 &
+}
+
+# Copy the theme in use (the user's, else the default) into the MANAGED places.
+# A failure is reported (report_place_failures) but doesn't stop the theme
+# change or the login.
+PLACE_FAILED=()
+place_theme_files() {
+    local pair rel src dest text light=0
+    if gtk_is_light; then light=1; fi
+    for pair in "${MANAGED[@]}"; do
+        rel=${pair%%:*}
+        dest=$CONFIG_HOME/${pair#*:}
+        # Same lookup as `felineos-theme path`: a theme rendered before this
+        # template existed falls back to the default's copy.
+        if [[ -f $USER_DIR/$rel ]]; then src=$USER_DIR/$rel; else src=$DEFAULT_DIR/$rel; fi
+        if ! [[ -f $src ]] || ! text=$(<"$src"); then
+            warn "can't read $src"
+            PLACE_FAILED+=("$dest")
+            continue
+        fi
+        if (( light )) && [[ $rel == gtk-* ]]; then text=${text%%$'\n'*}; fi
+        if ! place_managed "$dest" "$text"; then
+            warn "couldn't write $dest"
+            PLACE_FAILED+=("$dest")
+        fi
+    done
     return 0
+}
+
+cmd_refresh() {
+    lock 9    # not longer: the bar waits for this, then for `path` (10 seconds in all)
+    # The copies in apps' own folders are checked at every login, the default
+    # theme included: a new user gets them, and a deleted one comes back.
+    if [[ -f $USER_DIR/current ]] &&
+        ! [[ -f $USER_DIR/templates.stamp && $(<"$USER_DIR/templates.stamp") == "$(templates_stamp)" ]]; then
+        local palette
+        if ! palette=$(saved_palette); then
+            :   # a palette file that's gone: keep the theme as it is
+        elif ! (load_palette "$palette") || ! write_theme "$palette"; then
+            warn "couldn't render the theme again after an update: it stays as it was"
+        else
+            # Hyprland read its colors at login, before this ran.
+            if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then timeout 5 hyprctl reload >/dev/null 2>&1 || true; fi
+            pkill -USR1 -x -u "$(id -u)" kitty 2>/dev/null || true
+        fi
+    fi
+    place_theme_files
+    report_place_failures
 }
 
 cmd_set() {
     local palette
     palette=$(palette_for "$1")
     lock
-    write_theme "$palette"
+    skip_if_outdated
+    for_each_app note_app
+    write_theme "$palette" || die "couldn't write the theme to $USER_DIR: the old one stays"
+    remember_choice
+    place_theme_files
     set_gtk_accent "${P[gtk_accent]}"
     reload_apps
+    report_place_failures
     echo "Theme: ${P[name]}"
 }
 
 cmd_reset() {
     [[ -n $USER_DIR && $USER_DIR == */felineos/theme ]] || die "refusing to delete $USER_DIR"
-    lock
-    rm -rf "$USER_DIR"
     load_palette "$THEMES/forest.palette"
+    lock
+    skip_if_outdated
+    for_each_app note_app
+    remove_user_theme || die "couldn't remove $USER_DIR: the theme stays"
+    remember_choice
+    place_theme_files
     set_gtk_accent "${P[gtk_accent]}"
     reload_apps
+    report_place_failures
     echo "Theme: ${P[name]} (default)"
 }
 
@@ -317,10 +707,12 @@ cmd_menu() {
     if [[ $cur == "Custom #"* ]]; then labels+=("󰴱  Pick a color…  (current: ${cur#Custom })"); else labels+=("󰴱  Pick a color…"); fi
     idx=$(printf '%s\n' "${labels[@]}" | felineos-menu --dmenu --minimal-lines --index --prompt "Colors  ") || exit 0
     [[ $idx =~ ^[0-9]+$ ]] || exit 0
+    asked_now    # not when the menu opened
     if (( idx == ${#files[@]} )); then
         from_wallpaper
     elif (( idx == ${#files[@]} + 1 )); then
         hex=$(ask_color) || exit 0
+        asked_now
         from_color "$hex"
     elif (( idx < ${#files[@]} )); then
         if [[ ${files[idx]} == "$THEMES/forest.palette" ]]; then cmd_reset; else cmd_set "${files[idx]}"; fi
@@ -331,6 +723,7 @@ from_wallpaper() {
     from_image "$(felineos-wallpaper path)" Wallpaper
 }
 
+case ${1:-menu} in menu|set|reset|from-*) USER_CHOICE=1; asked_at_start ;; esac
 case ${1:-menu} in
     menu)    cmd_menu ;;
     list)    for f in "$THEMES"/*.palette; do basename "$f" .palette; done ;;
@@ -346,13 +739,15 @@ case ${1:-menu} in
     set)     [[ $# -eq 2 ]] || die "usage: felineos-theme set NAME|FILE"; cmd_set "$2" ;;
     reset)   cmd_reset ;;
     refresh) cmd_refresh ;;
-    from-wallpaper) from_wallpaper ;;
+    # --follow (felineos-wallpaper): only if the colors still come from the wallpaper
+    from-wallpaper) [[ ${2:-} != --follow ]] || FOLLOW=1; from_wallpaper ;;
     from-image)     [[ $# -eq 2 ]] || die "usage: felineos-theme from-image FILE"; from_image "$2" ;;
     from-color)     [[ $# -eq 2 ]] || die "usage: felineos-theme from-color RRGGBB"; from_color "$2" ;;
-    path)    [[ $# -eq 2 ]] || die "usage: felineos-theme path REL"
-             if [[ -f $USER_DIR/$2 ]]; then echo "$USER_DIR/$2"; else echo "$DEFAULT_DIR/$2"; fi ;;
+    path)    [[ $# -eq 2 || ( $# -eq 3 && $3 =~ ^-?[0-9]{1,4}$ ) ]] || die "usage: felineos-theme path REL [SECONDS]"
+             read_lock "${3:-10}"
+             theme_path "$2" ;;
     render)  [[ $# -eq 3 ]] || die "usage: felineos-theme render PALETTE OUTDIR"
-             load_palette "$2"; render "$3" ;;
+             load_palette "$2"; render "$3" || exit 1 ;;
     -h|--help|help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" ;;
     *)       die "unknown command '$1' (see: felineos-theme --help)" ;;
 esac

@@ -52,10 +52,13 @@ Install types:
 - **Erase a whole disk**: felineOS gets the whole disk.
 - **Next to Windows (dual boot)**, UEFI + GPT only: felineOS goes into the disk's largest free space and shares the existing EFI partition (never formatted); Windows appears in the felineOS boot menu. First shrink Windows in Disk Management (at least 32 GB, leave it "Unallocated"), turn off Fast Startup, and suspend BitLocker if it's on.
 
+On a UEFI PC, felineOS then comes first in the PC's own list of systems to start; the other systems stay in it. If your PC doesn't accept that, the installer says at the end what to do.
+
 It picks the fastest mirrors for your country, then installs:
 
 - btrfs (zstd compression) with subvolumes `@`, `@home`, `@log`, `@pkg`, `@snapshots`
-- snapper snapshots before and after every pacman update (snap-pac), bootable from the GRUB menu ("felineOS snapshots"); **Undo** in the felineOS panel (or Settings > Restore the system) puts the system back to one of them (your files stay). It first saves the current system as a snapshot ("Before restoring …"), so a restore can be undone the same way
+- snapper snapshots before and after every pacman update (snap-pac), bootable from the GRUB menu ("felineOS snapshots"); **Undo** in the felineOS panel (or Settings > Restore the system) puts the system back to one of them (your files stay; folders of the system that are btrfs subvolumes of their own, like Docker's or a `/games` you made that way, aren't in snapshots and move along to the restored system; if one can't, a message after the login tells the admins which). It first saves the current system as a snapshot ("Before restoring …"), so a restore can be undone the same way. What you install or change between the restore and the restart isn't in the restored system, but it ends up in that snapshot too (if that doesn't work, for example because the disk is full, a message after the login says so, and your old system is kept until it does). The next Undo deletes that old system, or `sudo felineos-rollback cleanup` does, but neither deletes one that can be the only copy, for example after an Undo from the GRUB menu, or if its snapshot was deleted: that one stays until you run `sudo felineos-rollback cleanup NAME` (`cleanup` tells you the name). Undo refuses while an update is being installed
+- **snapshots from before felineOS 0.14:** if you start one from the GRUB menu and keep it (Undo offers that), it's the old version in that snapshot that does it. Update felineOS right after the restart, before you use Undo or `felineos-rollback cleanup` again: the old version would delete the system you had before, with everything in it that isn't in a snapshot
 - linux-zen, with linux-lts as a fallback under "Advanced options"
 - GRUB for UEFI and BIOS, zram swap (tuned like Fedora/CachyOS: swappiness 180), greetd + tuigreet login, NetworkManager
 - pacman with 10 parallel downloads and colors; makepkg builds on all CPU cores
@@ -78,16 +81,20 @@ There is no desktop right-click menu (Hyprland has no desktop to click). Setting
 | Colors | felineOS color theme (Forest, Tabby, Tuxedo), from the wallpaper, or around a picked color |
 | Appearance | nwg-look (GTK theme, icons, cursor, fonts) |
 | Network connections | nm-connection-editor (VPN, static IP, enterprise Wi-Fi) |
-| Power mode | saver / balanced / performance / performance+ (see the felineOS panel below) |
+| Power mode | saver / balanced / performance / performance+, plus optional Auto: performance while a game runs (see the felineOS panel below) |
 | Power | lock / log out / suspend / reboot / shut down |
+| Report a problem | `felineos-report`: collects what a bug report needs (versions, GPU, monitors, errors, logs) into `~/felineos-report-….txt` and copies it. Your user name, host name, Wi-Fi names, addresses, serial numbers, disk IDs, and recognisable passwords and tokens are removed. Not everything personal can be recognised (window titles, file names; very short or everyday names are only partly removed), so read it before you share it. Nothing is sent anywhere |
 
-**Updates** (installed systems; the live USB doesn't update itself, the installer gets the newest packages): the pacman icon in the bar shows how many updates are waiting (checked once an hour, and again soon after a check that failed, e.g. while offline; right-click to check now). Click it to update everything (Arch and felineOS packages) in a terminal: type your password when asked. It first shows Arch Linux news since your last update, and stops to ask when a news item says an update needs manual intervention (`felineos-update news` prints them). From a terminal: `sudo pacman -Syu`. Afterwards it checks that every program can still start (`felineos-check-libs`) and tells you if Arch is halfway through an update (then update again a few hours later).
+**Updates** (installed systems; the live USB doesn't update itself, the installer gets the newest packages): the pacman icon in the bar shows how many updates are waiting (checked once an hour, and again soon after a check that failed, e.g. while offline; right-click to check now). Click it to update everything (Arch and felineOS packages) in a terminal: type your password when asked. It first shows Arch Linux news since your last update, and stops to ask when a news item says an update needs manual intervention (`felineos-update news` prints them). From a terminal: `sudo pacman -Syu`. Afterwards it says whether every step worked: if one failed (e.g. building the boot images) or the update stopped halfway, it shows what went wrong, tells you not to restart yet and how to go back (Undo). It also checks that every program can still start (`felineos-check-libs`) and tells you if Arch is halfway through an update (then update again a few hours later).
+
+**Is today's update safe?** Every 4 hours felineOS's CI installs everything the felineOS installer does, with the newest Arch updates, in a clean system and checks that the desktop's programs still start. It tests a fresh install only, not the upgrade of your system itself, so an OK is no guarantee. Before updating, `felineos-update` shows the result: OK, or a problem it found (the update button in the bar turns amber), and then asks `Update anyway? [y/N]`. If the check had no clear result, can't be reached or is more than 9 hours old, it says so and updates as usual. Never run commands from such a message: felineOS only shows the problem and a link to its own test. `felineos-update safety` shows the latest result.
 
 **Welcome window:** opens at the first login after installing: keyboard shortcuts, theme and wallpaper, gaming setup (Steam, Proton, launch options to copy, power mode), and how updates and Undo work. Open it again with "Welcome" in the app menu or Settings (`felineos-welcome`).
 
-**felineOS panel:** click the power button at the right end of the bar (right-click: the plain power menu). It slides out with this PC's info (system, kernel, CPU, GPU, uptime), **felineOS updates** (your felineOS packages, which have a new version, how many updates are waiting, an Update button, and Undo: restore the system from before an update, then restart; your files stay), the **power mode** in one click, quick access (apps, settings, wallpaper, colors, displays, Wi-Fi) and lock / suspend / log out / reboot / shut down (the last three ask for a second click). Escape or a click elsewhere closes it. Power modes:
+**felineOS panel:** click the power button at the right end of the bar (right-click: the plain power menu). It slides out with this PC's info (system, kernel, CPU, GPU, uptime), **felineOS updates** (your felineOS packages, which have a new version, how many updates are waiting, an Update button, and Undo: restore the system from before an update, then restart; your files stay), the **power mode** in one click, quick access (apps, settings, wallpaper, colors, displays, Wi-Fi, screenshot, report a problem, welcome) and lock / suspend / log out / reboot / shut down (the last three ask for a second click). Escape or a click elsewhere closes it. Power modes:
 - **Saver**: longer battery. **Balanced**: everyday use. **Performance**: full speed for games.
 - **Performance+**: full speed plus a light desktop with no blur, shadows, animations or rounded corners, for more FPS on weaker PCs. It stays on (also after a reboot) until you pick another mode.
+- **Auto** (a switch under the modes, off by default): switches to Performance while a game runs and back to your mode when the last game closes. A mode you pick by hand during a game wins (click Performance to keep it after the game). It notices Steam's Proton games and apps that say they're games (Wayland content type "game"), so some native Linux games don't trigger it. `felineos-powermode auto on`.
 
 From a terminal: `felineos-powermode set performance-plus` (or `power-saver`, `balanced`, `performance`).
 
@@ -95,9 +102,9 @@ From a terminal: `felineos-powermode set performance-plus` (or `power-saver`, `b
 
 **Menus:** every felineOS menu (apps, Settings, Power, Wi-Fi...) is fuzzel, started through `felineos-menu`. If fuzzel can't start, you get a notification saying so instead of nothing happening.
 
-**Games:** fullscreen games get direct scanout (lower input lag), VRR/FreeSync and may tear for even lower latency (Steam games; a game's own vsync still works). A fullscreen window keeps the screen from dimming and locking, so playing with only a controller is fine. The kernel doesn't slow down games that use "split locks" (like SteamOS). If a fullscreen game flickers, add `hl.config({ render = { direct_scanout = 0 } })` to your `~/.config/hypr/hyprland.lua`.
+**Games:** fullscreen games get direct scanout (lower input lag), VRR/FreeSync and may tear for even lower latency (Steam games; a game's own vsync still works). A fullscreen window keeps the screen from dimming and locking, so playing with only a controller is fine. The kernel doesn't slow down games that use "split locks" (like SteamOS). NTSync is loaded, so Proton and Wine games use the kernel's faster Windows-style sync. MangoHud (`mangohud %command%` in a game's launch options) uses your theme's colors. If a fullscreen game flickers, add `hl.config({ render = { direct_scanout = 0 } })` to your `~/.config/hypr/hyprland.lua`.
 
-Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default to a dark theme (adw-gtk3-dark) with the theme's accent color.
+Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default to a dark theme (adw-gtk3-dark) and take the felineOS theme's colors.
 
 ## Default keybinds
 | Keys | Action |
@@ -113,7 +120,9 @@ Networking is NetworkManager; Wi-Fi from a terminal: `nmtui`. GTK apps default t
 | Super + F | Fullscreen on / off |
 | Super + 1–0 | Switch workspace |
 | Super + Shift + 1–0 | Move window to workspace |
-| Print | Screenshot a region to clipboard |
+| Print | Screenshot of an area (saved in Pictures/Screenshots and copied) |
+| Shift+Print | Screenshot of the whole screen |
+| Super+Shift+Print | Screenshot of the active window (also Alt+Print, if your kernel's SysRq key doesn't catch it) |
 | Super + L | Lock screen (if it ever hangs: Ctrl+Alt+F2, log in, run `felineos-lock --restart`, then Ctrl+Alt+F1) |
 | Super + Shift + E | Power menu (lock, log out, suspend, reboot, shut down) |
 
@@ -122,16 +131,17 @@ Resolution and refresh rate are automatic: each monitor gets its native resoluti
 To change resolution, refresh rate, scale or layout by hand: Settings → Displays (nwg-displays). It saves to `~/.config/hypr/monitors.lua`, which the felineOS defaults load automatically.
 
 ## Themes
-**Settings → Colors** (or `felineos-theme set tuxedo`) switches the colors of Hyprland, Waybar, the dynamic island, fuzzel, mako, kitty, the lock screen and the GTK accent, live.
-- A theme is a palette: `/usr/share/felineos/themes/*.palette` (a few named hex colors). To make your own, copy one, change the colors, and run `felineos-theme set /path/to/mine.palette`.
+**Settings → Colors** (or `felineos-theme set tuxedo`) switches the colors of Hyprland, Waybar, the dynamic island, fuzzel, mako, kitty, the lock screen, GTK apps and MangoHud, live (GTK apps when they next start).
+- A theme is a palette: `/usr/share/felineos/themes/*.palette` (a few named hex colors). To make your own, copy one, change the name and the colors, and run `felineos-theme set /path/to/mine.palette`. (Name: up to 60 letters, digits, spaces or `# & ' ( ) + , . : _ ! -`; anything else is left out.)
 - Your chosen theme is saved in `~/.config/felineos/theme`; `felineos-theme reset` goes back to Forest.
 - **Colors from the wallpaper or one color:** Settings → Colors → *From the wallpaper* (or `felineos-theme from-wallpaper`) makes a theme from your wallpaper with matugen, and it follows when you change the wallpaper. *Pick a color…* builds a theme around one color: color wheel, eyedropper, or a hex code (`felineos-theme from-color ff8c42`). `felineos-theme from-image FILE` works with any picture.
+- GTK and MangoHud colors go into `~/.config/gtk-3.0/gtk.css`, `~/.config/gtk-4.0/gtk.css` and `~/.config/MangoHud/MangoHud.conf`, but only while those files start with the `felineOS-managed` line. Delete that line to make the file yours: felineOS never touches it again. With a light GTK color scheme the GTK colors are left out: after switching between light and dark in Settings → Appearance, close that window, and GTK apps you open from then on follow. (Switched elsewhere, or with Appearance opened from the app launcher: at the next login, or run `felineos-theme refresh`.)
 - In kitty only the background, text, cursor and selection follow the theme; the 16 terminal colors stay the same so `ls`, git and vim stay readable.
 
 ## Ricing
 - **Hyprland:** `~/.config/hypr/hyprland.lua` loads the felineOS defaults with `dofile(...)`. Add your changes below that line and they override the defaults, while you still get theme updates.
 - **Waybar, fuzzel, mako, hyprlock:** copy the generated file from `/usr/share/felineos/config/<app>/` to `~/.config/<app>/` and edit your copy. Yours wins over every theme.
-- **Idle times** (dim 5 min, lock 10, screen off 11, suspend 30 only on battery: plugged in or a desktop PC it stays on, so downloads keep going): copy `/usr/share/felineos/config/hypr/hypridle.conf` to `~/.config/hypr/`.
+- **Idle times** (dim 5 min, lock 10, screen off 11, suspend 30 only on battery: plugged in or a desktop PC it stays on, so downloads keep going): copy `/usr/share/felineos/config/hypr/hypridle.conf` to `~/.config/hypr/`, change them there and log in again. (Did you copy it before 0.14? Replace its two `brightnessctl` lines with `felineos-idle dim` and `felineos-idle undim`: with the old ones the screen can stay dark after a crash.) If the screen can't be locked (the lock screen doesn't start, or hypridle, which asks for it, keeps crashing), the PC doesn't go to sleep (it would wake up unlocked) and tells you so.
 - **kitty:** copy `/etc/xdg/kitty/kitty.conf` to `~/.config/kitty/kitty.conf`.
 
 ## Building and helping out

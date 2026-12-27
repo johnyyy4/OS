@@ -8,7 +8,51 @@
 # plugged in, and also when there is no battery at all (a desktop PC). Batteries
 # of devices (wireless mice, game controllers) don't count. Only a clear "no"
 # suspends: if it can't tell, the computer stays on.
-if [[ $(systemd-ac-power -v 2>/dev/null) == no ]]; then
-    exec systemctl suspend
+#
+# hypridle calls this only once. But the charger may be unplugged later; the sleep
+# can be refused (by a program, say, or because the lock screen doesn't work:
+# felineos-sleep-check); and the PC can wake up with nobody there. The battery would
+# run empty, so this looks again every 5 minutes until somebody is back. What keeps
+# the PC awake is only logged: nobody is there, and nobody asked for the sleep.
+# (journalctl -t felineos-idle-suspend)
+AGAIN=300
+
+on_battery() { [[ $(systemd-ac-power -v 2>/dev/null) == no ]]; }
+locked() { timeout 2 hyprctl locked 2>/dev/null; }      # true, false, or something else
+# Is our desktop the one on the screen? Somebody may be using a text console or another
+# desktop: ours only knows that nobody uses this one. (No answer: it's gone, or hangs.)
+shown() {
+    [[ $(locked) == @(true|false) ]] \
+        && [[ $(timeout 5 loginctl show-session "${XDG_SESSION_ID:-}" -p Active --value 2>/dev/null) != no ]]
+}
+# Somebody is back when the screen is turned on again (felineos-idle screen-on). A
+# user's own hypridle.conf may do without that: then when it's unlocked.
+away=${XDG_RUNTIME_DIR:-}/felineos-away.${HYPRLAND_INSTANCE_SIGNATURE:-}
+if [[ -e $away ]]; then back() { [[ ! -e $away ]]; }
+else back() { [[ $(locked) != true ]]; }; fi
+log() { logger -t felineos-idle-suspend -p user.info -- "$1"; }
+
+# Another one is still at it? One is enough for each desktop. (Without the file: only
+# one try.)
+again=0
+if [[ -n ${XDG_RUNTIME_DIR:-} ]] && { exec 9>"$XDG_RUNTIME_DIR/felineos-idle-suspend.lock.${HYPRLAND_INSTANCE_SIGNATURE:-}"; } 2>/dev/null; then
+    flock -n 9 || exit 0
+    again=1
 fi
-exit 0
+
+said=''
+while :; do
+    if ! on_battery; then why="not on battery (or it can't tell)"
+    elif ! shown; then why="somebody may be using another desktop or a text console"
+    elif felineos-power updating; then why="an update is being installed"
+    elif why=$(systemctl suspend 2>&1); then why=''
+    else why=${why:-systemctl suspend failed}
+    fi
+    # (once, not every 5 minutes)
+    [[ -z $why || $why == "$said" ]] || log "not suspended: $why"
+    said=$why
+    (( again )) || exit 0
+    # (These minutes stand still during a sleep.)
+    sleep "$AGAIN" 9>&-
+    ! back || { log "somebody is back (or Hyprland is gone): not suspending any more"; exit 0; }
+done

@@ -11,15 +11,58 @@
 # felineOS's hyprland.lua reads, so it stays on after a reload or a reboot.
 # The profile itself is remembered by power-profiles-daemon.
 #
+# Auto (off unless turned on): Performance while a game runs, then back to the
+# mode from before. Games = Steam's Proton games (window class steam_app_N) and
+# apps that say they're games, the same windows that may tear (hyprland.lua
+# tells this script how many run). Some native Linux games do neither.
+# Picking a mode by hand while a game runs wins: it stays after the game.
+#
 # Usage:
-#   felineos-powermode            pick from a menu (Settings > Power mode)
-#   felineos-powermode set MODE   power-saver | balanced | performance | performance-plus
-#   felineos-powermode status     one line of JSON: current mode + available modes
+#   felineos-powermode              pick from a menu (Settings > Power mode)
+#   felineos-powermode set MODE     power-saver | balanced | performance | performance-plus
+#   felineos-powermode auto on|off  Performance while a game runs
+#   felineos-powermode status       one line of JSON: current mode, available modes,
+#                                   auto (on/off), boosted (auto switched it for a game),
+#                                   game (while boosted: does one run now? null: unknown)
+#   felineos-powermode games N      Hyprland counted N games (called by Hyprland; recounted)
 set -uo pipefail
 
-STATE=${XDG_STATE_HOME:-$HOME/.local/state}/felineos/performance-plus
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/felineos
+STATE=$STATE_DIR/performance-plus
+# The mode to go back to after the games ("prev=balanced", or "prev=none" when
+# auto changed nothing). In ~/.local/state, not /run: a logout or a reboot in
+# the middle of a game must still put the mode back at the next login.
+BOOST=$STATE_DIR/game-boost
+LOCK=$STATE_DIR/powermode.lock
+AUTO=${XDG_CONFIG_HOME:-$HOME/.config}/felineos/powermode-auto
+# The problem last told by tell_once (gone after a logout).
+WARNED=${XDG_RUNTIME_DIR:-$STATE_DIR}/felineos-powermode-warned
+
+# What to do about it (a masked service has to be unmasked first).
+no_daemon() {
+    local cmd="sudo systemctl enable --now power-profiles-daemon"
+    [[ $(timeout 5 systemctl is-enabled power-profiles-daemon 2>/dev/null) != masked* ]] ||
+        cmd="sudo systemctl unmask power-profiles-daemon, then $cmd"
+    echo "power-profiles-daemon isn't running: $cmd"
+}
 
 notify() { notify-send -a "Power mode" "$@" 2>/dev/null || true; }
+tell()   { notify -u critical "$@"; }
+# For Hyprland's calls: the same problem isn't told again at every game that
+# opens or closes, until switching worked again (worked).
+tell_once() {
+    [[ -f $WARNED && $(<"$WARNED") == "$*" ]] && return 0
+    { printf '%s\n' "$*" >"$WARNED"; } 2>/dev/null
+    tell "$@"
+}
+worked() { rm -f -- "$WARNED" 2>/dev/null; }
+# power-profiles-daemon answers: if it stops again, that's told again.
+daemon_back() {
+    [[ -f $WARNED && $(<"$WARNED") == *"power-profiles-daemon isn't running"* ]] && worked
+    return 0
+}
+# How problems are told: always when the user asked for something.
+TELL=tell
 
 label() {
     case $1 in
@@ -32,14 +75,23 @@ label() {
 
 # Modes this PC has, in order. Performance+ needs no special hardware: without
 # a performance profile it keeps the current profile and only lightens the desktop.
+# Exit 1: power-profiles-daemon can't be reached.
 available() {
     local list
     list=$(powerprofilesctl list 2>/dev/null) || return 1
-    grep -q 'power-saver:' <<<"$list" && echo power-saver
-    grep -q 'balanced:'    <<<"$list" && echo balanced
-    grep -q 'performance:' <<<"$list" && echo performance
+    modes_in "$list"
+}
+
+# The same, from the output of "powerprofilesctl list".
+modes_in() {
+    grep -q 'power-saver:' <<<"$1" && echo power-saver
+    grep -q 'balanced:'    <<<"$1" && echo balanced
+    grep -q 'performance:' <<<"$1" && echo performance
     echo performance-plus
 }
+
+# The active profile in the output of "powerprofilesctl list" (marked with a *).
+active_in() { sed -n 's/^\* *\([a-z-]*\):.*/\1/p' <<<"$1"; }
 
 current() {
     if [[ -f $STATE ]]; then echo performance-plus; return; fi
@@ -49,22 +101,218 @@ current() {
 # Turn the light desktop on/off; hyprland.lua applies it on reload.
 light_desktop() {
     if [[ $1 == on ]]; then
-        [[ -f $STATE ]] && return
-        mkdir -p "${STATE%/*}" && : >"$STATE"
+        [[ -f $STATE ]] && return 0
+        if ! { mkdir -p "${STATE%/*}" && : >"$STATE"; }; then
+            tell "Couldn't turn on the light desktop" "Can't write $STATE"
+            return 1
+        fi
     else
-        [[ -f $STATE ]] || return
-        rm -f "$STATE"
+        [[ -f $STATE ]] || return 0
+        if ! rm -f "$STATE"; then
+            tell "Couldn't turn off the light desktop" "Can't remove $STATE"
+            return 1
+        fi
     fi
-    hyprctl reload >/dev/null 2>&1 || true
+    # On the disk now, like the profile (power-profiles-daemon syncs it): after
+    # a power loss the two must still match.
+    sync -- "$STATE_DIR" 2>/dev/null
+    if ! hyprctl reload >/dev/null 2>&1; then
+        tell "The desktop didn't reload" "The light desktop changes at the next login"
+        return 1
+    fi
+}
+
+# One change at a time: Hyprland may report games while the user picks a mode.
+lock() {
+    if ! { mkdir -p "$STATE_DIR" && exec 9>"$LOCK"; } 2>/dev/null; then
+        "$TELL" "Couldn't change the power mode" "Can't write in $STATE_DIR"
+        return 1
+    fi
+    if ! flock -w 10 9; then
+        "$TELL" "Power mode is busy, try again"
+        return 1
+    fi
+}
+
+# Save the mode to go back to after the games (call it locked). Written whole
+# or not at all, and on the disk before it returns: power-profiles-daemon syncs
+# its own state, so after a power loss the PC would stay in Performance with
+# nothing left to undo it. Only this file and its folder are synced, not the
+# whole disk. When it fails, no saved mode is left (an old one would be wrong).
+write_boost() {
+    if { printf 'prev=%s\n' "$1" >"$BOOST.new" && sync -- "$BOOST.new" &&
+            mv -f -- "$BOOST.new" "$BOOST" && sync -- "$STATE_DIR"; } 2>/dev/null; then
+        return 0
+    fi
+    rm -f -- "$BOOST.new" "$BOOST" 2>/dev/null
+    return 1
+}
+
+# Forget the saved mode. Synced too: coming back after a power loss, it would
+# undo a mode picked by hand since.
+forget_boost() {
+    [[ -e $BOOST ]] || return 0
+    if ! rm -f -- "$BOOST" 2>/dev/null; then
+        "$TELL" "Auto power mode may switch the mode again" "Can't remove $BOOST"
+        return 1
+    fi
+    sync -- "$STATE_DIR" 2>/dev/null
+    return 0
+}
+
+# The saved mode to go back to, as written (may be hand-edited).
+saved_prev() {
+    sed -n '/^prev=/{s///p;q}' "$BOOST" 2>/dev/null
+}
+
+# The games are gone (or auto was turned off): back to the mode from before,
+# unless the user changed it in the meantime. The saved mode is only removed
+# once it's been put back or there's certainly nothing to put back: when
+# power-profiles-daemon can't be reached (restarting at login) or the switch
+# fails, it stays, and the next game event or login tries again (exit 1).
+unboost() {
+    local prev cur list
+    [[ -f $BOOST ]] || return 0
+    prev=$(saved_prev)
+    # Auto changed nothing, or Performance+ was picked by hand since.
+    if [[ $prev == none || -f $STATE ]]; then
+        forget_boost
+        return
+    fi
+    list=$(powerprofilesctl list 2>/dev/null) && cur=$(active_in "$list")
+    if [[ -z ${cur:-} ]]; then
+        "$TELL" "Couldn't switch back from Performance" "$(no_daemon). It's tried again when a game opens or closes, or at the next login"
+        return 1
+    fi
+    daemon_back
+    # Picked by hand since (or already back): nothing to undo.
+    if [[ $cur != performance || $prev == performance ]]; then
+        forget_boost
+        return
+    fi
+    case $prev in
+        power-saver|balanced) grep -q "^[ *]*$prev:" <<<"$list" ;;
+        *) false ;;
+    esac || {
+        # Hand-edited, or a profile this PC no longer has: say so once.
+        "$TELL" "Power mode left on Performance" "The mode from before the game (${prev:-unknown}) can't be put back: pick one in the panel"
+        forget_boost
+        return
+    }
+    # Switched first, forgotten after: a power loss in between only means
+    # there's nothing left to undo at the next login.
+    if ! powerprofilesctl set "$prev" >/dev/null 2>&1; then
+        "$TELL" "Couldn't switch back to $prev" "It's tried again when a game opens or closes, or at the next login"
+        return 1
+    fi
+    worked
+    forget_boost
+}
+
+# Hyprland: the number of games changed (N = how many it counted). Only
+# switches the profile: never Performance+, never a config reload (that would
+# stutter the game that just started).
+# Hyprland's calls are separate processes that may take the lock out of order
+# (a splash window 1 -> 0 -> 1, a game crashing at once), so N is only a hint:
+# under the lock the games running now are counted again, and N is used only
+# when Hyprland can't be asked.
+games() {
+    # (nothing to do, and nothing to complain about, while auto is off)
+    [[ -f $AUTO || -f $BOOST ]] || return 0
+    TELL=tell_once
+    lock || return 1
+    sync_games "$1"
+}
+
+# The work of games, and of turning auto on (call it locked).
+sync_games() {
+    local n cur modes
+    n=$(running_games) || n=$1
+    # (auto off: a boost still saved, e.g. when "auto off" couldn't reach
+    # power-profiles-daemon, is undone even while the game runs)
+    if (( n > 0 )) && [[ -f $AUTO ]]; then
+        [[ -f $BOOST ]] && return 0
+        # Nothing is saved, so the next game event tries again.
+        if ! { modes=$(available) && cur=$(current) && [[ -n $cur ]]; }; then
+            "$TELL" "Auto power mode didn't switch" "$(no_daemon)"
+            return 1
+        fi
+        daemon_back
+        if [[ $cur == performance || $cur == performance-plus ]] ||
+                ! grep -qx performance <<<"$modes"; then
+            write_boost none
+            return
+        fi
+        # Saved first: a switch without a record could never be undone.
+        if ! write_boost "$cur"; then
+            "$TELL" "Auto power mode didn't switch" "Can't write $BOOST"
+            return 1
+        fi
+        # (an error may come after the switch was made, e.g. a timeout: then
+        # the record has to stay)
+        if ! powerprofilesctl set performance >/dev/null 2>&1 &&
+                [[ $(powerprofilesctl get 2>/dev/null) != performance ]]; then
+            forget_boost
+            "$TELL" "Auto power mode didn't switch" "power-profiles-daemon didn't switch to Performance"
+            return 1
+        fi
+        worked
+    else
+        unboost
+    fi
+}
+
+# Games running now (mapped windows only, like hyprland.lua). Same test as
+# isGame in hyprland.lua: keep the two in step. Exit 1 when Hyprland can't
+# be asked.
+running_games() {
+    local n
+    n=$(hyprctl clients -j 2>/dev/null |
+        jq '[.[] | select(.mapped != false)
+                 | select((.class // "" | test("^steam_app_[0-9]+$")) or .contentType == "game")] | length' 2>/dev/null)
+    [[ $n =~ ^[0-9]+$ ]] || return 1
+    echo "$n"
+}
+
+auto() {
+    local modes
+    case ${1:-} in
+        on)  if modes=$(available) && ! grep -qx performance <<<"$modes"; then
+                 tell "Couldn't turn on Auto" "This PC has no Performance mode to switch to"
+                 return 1
+             fi
+             lock || return 1
+             if ! { mkdir -p "${AUTO%/*}" && : >"$AUTO"; } 2>/dev/null; then
+                 tell "Couldn't turn on Auto" "Can't write $AUTO"
+                 return 1
+             fi
+             # (Hyprland only reports changes: count the games running now.
+             # Auto is on even if switching fails now, which sync_games tells)
+             sync_games 0
+             return 0 ;;
+        off) lock || return 1
+             if ! rm -f -- "$AUTO" 2>/dev/null; then
+                 tell "Couldn't turn off Auto: it's still on" "Can't remove $AUTO"
+                 return 1
+             fi
+             unboost ;;
+        *)   echo "usage: felineos-powermode auto on|off" >&2; return 1 ;;
+    esac
 }
 
 set_mode() {
-    local mode=$1 profile=$1 modes
+    local mode=$1 profile=$1 modes n
+    # Locked from the start: a game closing right now must not switch back
+    # over the mode being picked.
+    lock || return 1
     # (a list in a variable: `available | grep -q` would fail under pipefail
     # when grep stops reading early)
-    modes=$(available)
+    if ! modes=$(available); then
+        tell "Couldn't switch to $mode" "$(no_daemon)"
+        return 1
+    fi
     if ! grep -qx -- "$mode" <<<"$modes"; then
-        notify -u critical "This PC has no $mode mode"
+        tell "This PC has no $mode mode"
         return 1
     fi
     if [[ $mode == performance-plus ]]; then
@@ -72,36 +320,75 @@ set_mode() {
         grep -qx performance <<<"$modes" || profile=""
     fi
     if [[ -n $profile ]] && ! powerprofilesctl set "$profile"; then
-        notify -u critical "Couldn't switch to $mode"
+        tell "Couldn't switch to $mode"
         return 1
+    fi
+    # Picked by hand: this mode stays after the game too. While a game runs,
+    # "prev=none" also keeps auto from switching again when the light desktop's
+    # reload below makes Hyprland report the running games once more.
+    n=$(running_games) || n=0
+    if [[ -f $AUTO ]] && (( n > 0 )); then
+        write_boost none ||
+            tell "Auto power mode may switch the mode again" "Can't write $BOOST"
+    else
+        forget_boost
     fi
     if [[ $mode == performance-plus ]]; then light_desktop on; else light_desktop off; fi
 }
 
 status() {
-    local modes
-    if ! modes=$(available); then
-        jq -cn '{available: false, current: "", modes: []}'
+    local list modes cur prev n auto=false boosted=false game=null
+    [[ -f $AUTO ]] && auto=true
+    if ! list=$(powerprofilesctl list 2>/dev/null); then
+        jq -cn --argjson auto "$auto" '{available: false, current: "", modes: [], auto: $auto, boosted: false, game: null}'
         return
     fi
-    jq -cn --arg cur "$(current)" --arg modes "$modes" \
-        '{available: true, current: $cur, modes: ($modes | split("\n") | map(select(. != "")))}'
+    # (one call for everything: the panel asks every few seconds while it's open)
+    modes=$(modes_in "$list")
+    cur=$(active_in "$list")
+    if [[ -f $STATE ]]; then
+        cur=performance-plus
+    elif [[ $cur == performance && -f $BOOST ]]; then
+        prev=$(saved_prev)
+        if [[ $prev == power-saver || $prev == balanced ]] && grep -qx "$prev" <<<"$modes"; then
+            boosted=true
+            n=$(running_games) && { (( n > 0 )) && game=true || game=false; }
+        fi
+    fi
+    jq -cn --arg cur "$cur" --arg modes "$modes" --argjson auto "$auto" --argjson boosted "$boosted" --argjson game "$game" \
+        '{available: true, current: $cur, modes: ($modes | split("\n") | map(select(. != ""))),
+          auto: $auto, boosted: $boosted, game: $game}'
 }
 
 menu() {
-    local cur modes=() labels=() idx m l
-    if ! cur=$(current) || [[ -z $cur ]]; then
-        notify -u critical "Power modes aren't available" "power-profiles-daemon isn't running: sudo systemctl enable --now power-profiles-daemon"
+    local cur list modes=() labels=() idx m l
+    if ! { list=$(available) && cur=$(current) && [[ -n $cur ]]; }; then
+        tell "Power modes aren't available" "$(no_daemon)"
         exit 1
     fi
-    mapfile -t modes < <(available)
+    mapfile -t modes <<<"$list"
     for m in "${modes[@]}"; do
         l=$(label "$m")
         [[ $m == "$cur" ]] && l+="  (current)"
         labels+=("$l")
     done
+    # The last line: the auto switch (without a performance mode it would do
+    # nothing: then only shown to turn it off).
+    if [[ -f $AUTO ]]; then
+        labels+=("󰊗  Auto: Performance while a game runs (on)")
+    elif grep -qx performance <<<"$list"; then
+        labels+=("󰊗  Auto: Performance while a game runs (off)")
+    fi
     idx=$(printf '%s\n' "${labels[@]}" | felineos-menu --dmenu --minimal-lines --index --prompt "Power mode  ") || exit 0
-    [[ $idx =~ ^[0-9]+$ ]] && (( idx < ${#modes[@]} )) || exit 0
+    [[ $idx =~ ^[0-9]+$ ]] && (( idx < ${#labels[@]} )) || exit 0
+    if (( idx == ${#modes[@]} )); then
+        if [[ -f $AUTO ]]; then
+            auto off && notify "Auto power mode: off"
+        else
+            auto on && notify "Auto power mode: on" "Performance while a game runs, then back to the mode from before"
+        fi
+        return
+    fi
     set_mode "${modes[idx]}" && notify "Power mode: $(label "${modes[idx]}" | sed 's/^[^ ]*  //')"
 }
 
@@ -110,6 +397,9 @@ case ${1:-menu} in
     set)    [[ -n ${2:-} ]] || { echo "usage: felineos-powermode set MODE" >&2; exit 1; }
             set_mode "$2" ;;
     status) status ;;
+    auto)   auto "${2:-}" ;;
+    games)  [[ ${2:-} =~ ^[0-9]+$ ]] || { echo "usage: felineos-powermode games N" >&2; exit 1; }
+            games "$2" ;;
     -h|--help|help) sed -n '2,/^set -uo/{/^set -uo/d;s/^# \{0,1\}//;p}' "$0" ;;
     *)      echo "felineos-powermode: unknown command '$1' (see: felineos-powermode --help)" >&2; exit 1 ;;
 esac

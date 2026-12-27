@@ -2,8 +2,22 @@
 # felineos-mako: start mako with ~/.config/mako/config if the user has one,
 # otherwise the felineOS config in the current theme (see felineos-theme).
 # mako doesn't search XDG_CONFIG_DIRS, hence --config.
-felineos-theme refresh 2>/dev/null || true    # after felineOS updates, see felineos-theme
+felineos-theme refresh || true    # after felineOS updates, see felineos-theme (warnings: journalctl -t felineos-theme)
 if [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/mako/config ]]; then
     exec mako "$@"
 fi
-exec mako --config "$(felineos-theme path mako/config)" "$@"
+conf=$(felineos-theme path mako/config $((9 - SECONDS)))    # (10 seconds in all, refresh included)
+# Through a link that stays the same: after a theme change felineos-theme points
+# it to the new config and mako reads it again, without a restart.
+link=${XDG_RUNTIME_DIR:-}/felineos-mako.conf
+if [[ -n ${XDG_RUNTIME_DIR:-} ]] && ln -sfn -- "$conf" "$link" 2>/dev/null; then conf=$link; fi
+# A notification sent while mako isn't running makes D-Bus start a plain "mako",
+# with its stock look: ours takes its place.
+stock='^([^ ]*/)?mako$'
+if pkill -u "$(id -u)" -f "$stock"; then
+    for _ in {1..20}; do
+        pgrep -u "$(id -u)" -f "$stock" >/dev/null || break
+        sleep 0.05
+    done
+fi
+exec mako --config "$conf" "$@"

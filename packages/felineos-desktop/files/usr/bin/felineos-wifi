@@ -5,12 +5,10 @@
 set -uo pipefail
 
 # All Wi-Fi notifications reuse one bubble, so "Connecting…" turns into
-# "Connected" (or the error) instead of stacking up.
-NID_FILE="${XDG_RUNTIME_DIR:-/tmp}/felineos-wifi.nid"
+# "Connected" (or the error) instead of stacking up. (By a name, not by its number:
+# after a new login that number may belong to another program's message.)
 notify() {
-    local id
-    id=$(cat "$NID_FILE" 2>/dev/null)
-    notify-send -a "Wi-Fi" -p ${id:+-r "$id"} "$@" >"$NID_FILE" 2>/dev/null || true
+    notify-send -a "Wi-Fi" -h string:x-canonical-private-synchronous:felineos-wifi "$@" 2>/dev/null || true
 }
 
 # fuzzel (via felineos-menu) in dmenu mode; returns non-zero when the user presses Esc.

@@ -1,0 +1,19 @@
+# felineOS: don't sleep while the lock screen was asked for but doesn't work: the
+# PC would wake up unlocked. The sleep units (and NVIDIA's, which already switch
+# the screen away) wait for this one: 10-felineos-lock.conf in their folders.
+# If it fails, or hangs, the PC stays awake. If the script or this unit is missing
+# (an update that stopped halfway), or you masked it, the PC sleeps without it.
+[Unit]
+Description=Check that the lock screen works before sleep
+DefaultDependencies=no
+After=sleep.target
+ConditionFileNotEmpty=/usr/bin/felineos-sleep-check
+ConditionFileIsExecutable=/usr/bin/felineos-sleep-check
+OnFailure=felineos-sleep-check-failed.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/felineos-sleep-check
+TimeoutStartSec=45
+TimeoutStopSec=5

@@ -1,0 +1,8 @@
+# felineOS: felineos-sleep-check.service cancelled the sleep. It says why itself
+# and exits with 75; anything else (it broke or was cut off) is said here.
+[Unit]
+Description=Say that the PC doesn't sleep because the lock screen check broke
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '[ "$$MONITOR_EXIT_STATUS" = 75 ] || timeout -k 5 30 /usr/bin/felineos-sleep-check --failed || timeout -k 1 5 wall "felineOS: not going to sleep, the lock screen check does not work (journalctl -u felineos-sleep-check)"'

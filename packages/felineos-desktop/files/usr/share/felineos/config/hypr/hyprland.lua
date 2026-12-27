@@ -115,9 +115,7 @@ hl.on("hyprland.start", function ()
     -- "Show at startup" is ticked). Opened again from the app menu or Settings.
     hl.exec_cmd("felineos-welcome --login")
     -- Idle: dim, lock, screen off, suspend (/usr/share/felineos/config/hypr/hypridle.conf).
-    -- Not on the live USB: it would suspend in the middle of a long install.
-    -- NOTE: use `test`, not `[ ... ]`: a leading "[...]" is Hyprland's exec-rules syntax.
-    hl.exec_cmd("test -d /run/archiso || { test -f ~/.config/hypr/hypridle.conf && exec hypridle || exec hypridle -c /usr/share/felineos/config/hypr/hypridle.conf; }")
+    hl.exec_cmd("felineos-idle start")
 end)
 
 
@@ -286,7 +284,16 @@ hl.bind(mainMod .. " + G", hl.dsp.exec_cmd("steam"))
 hl.bind(mainMod .. " + B", hl.dsp.exec_cmd(browser))
 hl.bind(mainMod .. " + I", hl.dsp.exec_cmd("felineos-settings"))
 hl.bind(mainMod .. " + J", hl.dsp.layout("togglesplit"))
-hl.bind("Print", hl.dsp.exec_cmd('grim -g "$(slurp)" - | wl-copy'))
+-- Screenshots: saved in Pictures/Screenshots and copied (felineos-screenshot).
+-- The window shot is Super+Shift+Print: Alt+Print is the kernel's magic SysRq
+-- key, which the kernel usually keeps for itself (it never reaches Hyprland).
+-- Alt+Print stays bound for the PCs where it does get through (many keyboards
+-- send it as SysRq, so both names are bound).
+hl.bind("Print",                         hl.dsp.exec_cmd("felineos-screenshot area"))
+hl.bind("SHIFT + Print",                 hl.dsp.exec_cmd("felineos-screenshot screen"))
+hl.bind(mainMod .. " + SHIFT + Print",   hl.dsp.exec_cmd("felineos-screenshot window"))
+hl.bind("ALT + Print",                   hl.dsp.exec_cmd("felineos-screenshot window"))
+hl.bind("ALT + Sys_Req",                 hl.dsp.exec_cmd("felineos-screenshot window"))
 
 hl.bind(mainMod .. " + left",  hl.dsp.focus({ direction = "left" }))
 hl.bind(mainMod .. " + right", hl.dsp.focus({ direction = "right" }))
@@ -371,6 +378,8 @@ hl.window_rule({
 -- only: Steam games (class steam_app_N) and apps that say they're games. A game
 -- with its own vsync turned on doesn't tear. Don't want it? In your hyprland.lua:
 -- hl.config({ general = { allow_tearing = false } })
+-- The same test finds games for the auto power mode (isGame, GAMES: AUTO POWER
+-- MODE below, and running_games in felineos-powermode): change them together.
 hl.window_rule({
     name  = "felineos-games-tearing",
     match = { class = "^(steam_app_[0-9]+)$" },
@@ -439,3 +448,75 @@ if fileExists(stateHome .. "/felineos/performance-plus") then
         animations = { enabled = false },
     })
 end
+
+
+--------------------------------
+---- GAMES: AUTO POWER MODE ----
+--------------------------------
+
+-- Power mode "Auto: Performance while a game runs" (felineos-powermode auto,
+-- off unless turned on in the panel or Settings > Power mode). Hyprland tells
+-- felineos-powermode when the first game opens and when the last one closes;
+-- the script decides what to do (nothing while auto is off).
+-- Games: the same windows as the tearing rules above (Steam's steam_app_N
+-- classes, apps that say they're games): change both together.
+local function isGame(w)
+    local class = w.class or ""
+    return class:match("^steam_app_%d+$") ~= nil or w.content_type == "game"
+end
+
+-- The count last sent. nil after every login and config reload (Lua starts
+-- fresh), so the first check is always sent: a boost left over from a logout
+-- or a crash in the middle of a game is undone then.
+-- Every change of the count is sent, not only "some" <-> "none": the script
+-- counts the games again under its lock (these calls may arrive out of order),
+-- so any later call also repairs a call that got lost (the script couldn't
+-- start or gave up waiting for its lock). A lost call is noticed only at the
+-- next change; the script keeps its saved mode until it has put it back, and
+-- the first check at the next login tries again.
+local gamesSent = nil
+
+local function syncGames()
+    local n = 0
+    for _, w in ipairs(hl.get_windows() or {}) do   -- (open windows only)
+        if isGame(w) then n = n + 1 end
+    end
+    if n ~= gamesSent then
+        gamesSent = n
+        hl.exec_cmd("felineos-powermode games " .. n)
+    end
+end
+
+-- The events below only start a short timer; the windows are counted when it
+-- fires. NEVER ask Hyprland about windows (hl.get_windows, w.class...) in a
+-- window event itself: some come while Hyprland is changing or emptying its
+-- window list, and reading the list then crashes all of Hyprland (0.57: at
+-- every logout; pcall can't catch that). "hyprland.shutdown" can't guard
+-- against it: a plain SIGTERM (reboot, power off) doesn't send it. Timers only
+-- fire from Hyprland's main loop, between events, and never while it shuts down.
+-- It also makes one check out of a burst of events (many windows opening).
+local syncPending = false
+local function syncSoon()
+    if syncPending then return end
+    hl.timer(function ()
+        syncPending = false   -- first: an error below must not stop later checks
+        syncGames()
+    end, { timeout = 100, type = "oneshot" })
+    syncPending = true
+end
+
+-- (Handlers and timers are dropped on every reload, so these never pile up.)
+hl.on("hyprland.start", syncSoon)
+-- After a reload. Not "config.reloaded": `Hyprland --verify-config` sends that
+-- too, but has no main loop, and crashes at its end when a timer was started.
+hl.on("config.props_refreshed", syncSoon)
+hl.on("window.open",  syncSoon)
+hl.on("window.class", syncSoon)   -- XWayland games may set it late
+hl.on("window.close", syncSoon)   -- also when the game crashed or was killed
+-- A game may say it's a game (content type) only after its window opened.
+-- Hyprland has no event for that alone, so it's noticed at the window's next
+-- rule check, focus or fullscreen change (a game going fullscreen, a click
+-- into it). The tearing rule above sees it at the same moments.
+hl.on("window.update_rules", syncSoon)
+hl.on("window.fullscreen",   syncSoon)
+hl.on("window.active",       syncSoon)

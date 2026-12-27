@@ -80,3 +80,6 @@ window#waybar {
 #custom-update.pending { color: @accent2; font-weight: bold; }
 #custom-update.updated { color: @subtext; }
 #custom-update.unknown { color: @subtext; }
+/* Updates waiting, and felineOS's test found a problem with them: a fixed
+   amber in every theme (no palette has a warning color). */
+#custom-update.warning { color: #f0a020; font-weight: bold; }

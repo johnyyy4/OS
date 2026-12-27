@@ -10,17 +10,31 @@
 # Before updating it shows Arch Linux's news since your last update. News that
 # asks for "manual intervention" (an update that needs a step by hand, or it
 # can break the system) stops the update until you've read it and say yes.
+# The same goes for a problem felineOS's own test of today's updates found
+# (the bar button turns amber then), and when no snapshot can be made.
+# Afterwards it says whether every step really worked and the PC can start
+# again: pacman reports success even when e.g. building the boot images failed.
+# What an update left unfinished is repaired by the next one; the bar button is
+# amber until then. (/usr/lib/felineos/update.py decides all that.)
 #
 # Usage:
 #   felineos-update          open the update terminal (the bar button)
 #   felineos-update run      the update itself, inside that terminal
 #   felineos-update status   one line of JSON for Waybar
+#   felineos-update state    what's open from earlier updates, as JSON
 #   felineos-update list [--fresh]   the waiting updates (checkupdates' lines)
 #   felineos-update refresh  check again now (right-click on the bar button)
 #   felineos-update news     print Arch's news since the last update
+#   felineos-update safety   felineOS's latest test of today's updates
+#   felineos-update forget   stop the reminder about a failed step (once it's fixed)
+# `run` ends with 0 if it said "Done" and nothing else, 1 if nothing was updated
+# and nothing is wrong, 2 if there's more to know, 3 if it can't tell. `state`
+# ends with 0 if nothing is open, 3 if it can't tell, else 2.
 set -uo pipefail
+umask 022   # whoever starts this: others may read what it makes, but not write to it
 
 SIGNAL=8   # Waybar module "custom/update" has "signal": 8
+PARTS=/usr/lib/felineos
 
 refresh_bar() { pkill -RTMIN+$SIGNAL -x -u "$(id -u)" waybar 2>/dev/null || true; }
 
@@ -32,87 +46,266 @@ refresh_bar() { pkill -RTMIN+$SIGNAL -x -u "$(id -u)" waybar 2>/dev/null || true
 # removing anything (pacman) makes the next one check again.
 # --fresh: check now, and refresh the bar with the result.
 list() {
-    local cache=${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/felineos-updates} out rc lock
-    [[ -n $cache ]] || { checkupdates 2>/dev/null; return; }
-    exec {lock}>"$cache.lock"
-    flock "$lock"
-    if [[ ${1:-} != --fresh && -f $cache && $cache -nt /var/lib/pacman/local \
-          && -n $(find "$cache" -mmin -60 2>/dev/null) ]]; then
+    local cache=${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/felineos-updates} out rc lock age
+    # The lists it downloads never go to checkupdates' usual folder in /tmp:
+    # everybody could have made that before, with lists of his own in it.
+    if [[ -z $cache ]]; then
+        cache=$(mktemp -d) || return 1
+        CHECKUPDATES_DB=$cache checkupdates 2>/dev/null; rc=$?
+        rm -rf -- "$cache"
+        return "$rc"
+    fi
+    # Wait for another check that's running, but not forever (a stuck one would
+    # hang the bar). Children don't get the lock: one that hangs or stays
+    # behind would keep it.
+    exec {lock}>"$cache.lock" || return 1
+    flock -w 60 "$lock" || { exec {lock}>&-; return 1; }
+    # (From the future: the clock was set back, so its age means nothing.)
+    age=$(( EPOCHSECONDS - $(stat -c %Y "$cache" 2>/dev/null || echo 0) ))
+    if [[ ${1:-} != --fresh && $cache -nt /var/lib/pacman/local ]] && (( age >= 0 && age < 3600 )); then
         rc=$(head -n 1 "$cache")
         if [[ $rc == 0 || $rc == 2 ]]; then
             tail -n +2 "$cache"
+            exec {lock}>&-
             return "$rc"
         fi
     fi
-    out=$(checkupdates 2>/dev/null); rc=$?
+    out=$(CHECKUPDATES_DB=$cache.db checkupdates 2>/dev/null {lock}>&-); rc=$?
     if (( rc == 0 || rc == 2 )); then
         { echo "$rc"; [[ -z $out ]] || printf '%s\n' "$out"; } >"$cache.tmp" && mv "$cache.tmp" "$cache"
     else
         rm -f "$cache"
     fi
+    exec {lock}>&-
     [[ -z $out ]] || printf '%s\n' "$out"
     if [[ ${1:-} == --fresh ]]; then refresh_bar; fi
     return "$rc"
 }
 
-# When this PC was last updated: saved by `run` after each update.
+# When this PC was last updated: saved after each update that installed
+# something. Two lines: when the news it showed was fetched, and when it was done
+# (updates in pacman's log up to then are this one).
 STAMP=${XDG_STATE_HOME:-$HOME/.local/state}/felineos/last-update
+
+# For both checks below: what they show in the terminal comes from the internet.
+WEB=$(cat <<'EOF'
+import unicodedata, urllib.error, urllib.request
+
+def clean(value, limit):
+    # Shown in a terminal and the bar: no control or format characters (an
+    # escape sequence could rewrite the screen), one line.
+    if not isinstance(value, str):
+        return ""
+    text = "".join(c for c in value if c.isspace() or unicodedata.category(c)[0] != "C")
+    return " ".join(text.split())[:limit]
+
+class HttpsOnly(urllib.request.HTTPRedirectHandler):
+    # It's trusted because it comes over HTTPS: never follow a redirect away
+    # from it.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.full_url.startswith("https:") and not newurl.startswith("https:"):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+def fetch(url, limit, timeout):
+    req = urllib.request.Request(url, headers={"User-Agent": "felineos-update"})
+    with urllib.request.build_opener(HttpsOnly).open(req, timeout=timeout) as r:
+        return r.read(limit)
+EOF
+)
 
 # Arch news since the last update (or the last 30 days): a few lines per news
 # item. Exit 0 = nothing to show, 10 = news, 11 = news that needs manual
-# intervention, 1 = couldn't fetch it (offline).
+# intervention, anything else = couldn't fetch it (offline).
 news() {
-    python3 -I - "$STAMP" <<'EOF'
-import email.utils, html, os, re, sys, time, urllib.request, xml.etree.ElementTree as ET
+    # urllib's timeout is per read: `timeout` limits the whole download.
+    timeout --foreground -k 2 30 python3 -X utf8 -I - "$STAMP" "$PARTS" < <(printf '%s\n' "$WEB"; cat <<'EOF'
+import email.utils, html, re, sys, xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
 def last_update():
     # The newest of: our own stamp, pacman's last full system upgrade (also
-    # counts updates done in a terminal), else 30 days ago.
-    found = [datetime.now(timezone.utc) - timedelta(days=30)]
+    # counts updates done in a terminal), else 30 days ago. pacman logs the
+    # start before it asks and downloads: it only counts once its transaction
+    # completed. Not so when the user said no, a download failed, or there was
+    # nothing to do: then the news is shown again. (Our own ones have the stamp.
+    # Without it, nobody knows whether the news was shown.)
+    now = datetime.now(timezone.utc)
+    found = [now - timedelta(days=30)]
+    done = now - timedelta(days=36500)   # when the update with this stamp was done
     try:
-        found.append(datetime.fromisoformat(open(sys.argv[1]).read().strip()).astimezone())
+        fetched, _, done = open(sys.argv[1]).read().partition("\n")
+        done = datetime.fromisoformat(done.strip()).astimezone()
+        found.append(datetime.fromisoformat(fetched.strip()).astimezone())
     except Exception:
         pass
     try:
-        last = None
-        with open("/var/log/pacman.log", errors="replace") as f:
-            for line in f:
-                if "starting full system upgrade" in line:
-                    last = line[1:line.index("]")]
-        if last:
-            found.append(datetime.strptime(last, "%Y-%m-%dT%H:%M:%S%z"))
+        sys.path.insert(0, sys.argv[2])
+        from update import apart, load, runs, settings
+        for t in runs(apart(load(settings()[0]["LogFile"][0]).decode(errors="replace"))):
+            if t["upgrade"] and t["end"] == "completed" and t["own"] is False:
+                when = datetime.fromtimestamp(t["start"], timezone.utc)
+                if when > done:   # (else it's the stamp's own)
+                    found.append(when)
     except Exception:
         pass
-    return max(found)
+    return max(when for when in found if when <= now)   # (else the clock was wrong then)
 
 since = last_update()
 try:
-    url = os.environ.get("FELINEOS_NEWS_URL", "https://archlinux.org/feeds/news/")   # (tests)
-    req = urllib.request.Request(url, headers={"User-Agent": "felineos-update"})
-    root = ET.fromstring(urllib.request.urlopen(req, timeout=10).read())
+    root = ET.fromstring(fetch("https://archlinux.org/feeds/news/", 4 << 20, 10))
 except Exception:
     sys.exit(1)
 
 manual = False
-shown = 0
+shown = dated = 0
 for item in root.iter("item"):
     try:
         date = email.utils.parsedate_to_datetime(item.findtext("pubDate", "")).astimezone()
     except Exception:
         continue
+    dated += 1
     if date <= since:
         continue
-    title = item.findtext("title", "").strip()
-    text = html.unescape(re.sub(r"<[^>]+>", "", item.findtext("description", "")))
-    needs_hand = "manual intervention" in (title + " " + text).lower()
+    title = clean(item.findtext("title", ""), 200)
+    text = title + "\n" + item.findtext("description", "")
+    # Whatever is between the two words: a line break, a no-break space, a tag.
+    needs_hand = any(re.search(r"manual[\W_]+intervention", html.unescape(re.sub(r"<[^>]*>", tag, text)), re.I) for tag in ("", " "))
     manual |= needs_hand
     mark = "\033[1;31m[read this first]\033[0m " if needs_hand else ""
     print(f"  {mark}\033[1m{title}\033[0m  ({date:%d %b %Y})")
-    print(f"    {item.findtext('link', '').strip()}")
+    link = item.findtext("link", "").strip()
+    if not re.fullmatch(r"https://archlinux\.org/[\w./%#?=&~+-]*", link, re.A):
+        link = "https://archlinux.org/news/"
+    print(f"    {link}")
     shown += 1
+if not dated:
+    sys.exit(1)   # not one usable date: a broken feed, not "no news"
 sys.exit(11 if manual else 10 if shown else 0)
 EOF
+    )
+}
+
+# felineOS's own test of today's updates: every 4 hours GitHub installs the
+# newest Arch + felineOS packages in a fresh system and checks that they work
+# (scripts/update-safety-check.sh), then publishes the result. Exit 0 = green,
+# 20 = red: a real problem. Both print four lines: the test time, when this
+# result gets too old (seconds since 1970), the reason and a link to the test
+# (green: both empty). Exit 1 = unknown (prints why: offline, no recent result,
+# or the test itself couldn't tell). A result that's old, from the future or
+# malformed is unknown, never green. $1: time limit in seconds, for all of it.
+safety() {
+    local out rc
+    # urllib's timeout is per read, so a server sending a byte now and then
+    # could keep it busy forever: `timeout` limits the whole request.
+    out=$(timeout --foreground -k 2 "${1:-15}" python3 -I - 2>/dev/null < <(printf '%s\n' "$WEB"; cat <<'EOF'
+import json, re, sys
+from datetime import datetime, timedelta, timezone
+
+URL = "https://github.com/johnyyy4/OS/releases/download/update-status/status.json"
+MAX = 16384
+# Two missed tests in a row (they run every 4 hours), plus an hour for the
+# test itself: after that the result says too little about today's updates.
+MAX_AGE = timedelta(hours=9)
+
+sys.stdout.reconfigure(errors="replace")
+
+def unknown(why):
+    print(why)
+    sys.exit(1)
+
+try:
+    raw = fetch(URL, MAX + 1, 5)
+except urllib.error.HTTPError as e:
+    unknown(f"no test result online (HTTP {e.code})")
+except Exception:
+    unknown("offline?")
+if len(raw) > MAX:
+    unknown("the test result is too big")
+
+try:
+    st = json.loads(raw.decode("utf-8"))
+    schema, state = st["schema"], st["state"]
+    checked = datetime.fromisoformat(st["checked_at"])
+    if checked.tzinfo is None:
+        raise ValueError("no time zone")
+    checked = checked.astimezone(timezone.utc)
+except Exception:
+    unknown("the test result is unreadable")
+if type(schema) is not int or schema != 1:
+    unknown("the test result is in a format this felineos-update doesn't know")
+if state not in ("green", "red", "unknown"):
+    unknown("the test result is unreadable")
+now = datetime.now(timezone.utc)
+if checked > now + timedelta(hours=1):
+    unknown("the test result's time is in the future (is this PC's clock right?)")
+if checked <= now - MAX_AGE:
+    hours = int((now - checked).total_seconds() // 3600)
+    unknown(f"the last test is {hours} hours old")
+
+time = checked.strftime("%H:%M UTC")
+reason = clean(st.get("reason"), 200) or "(no reason given)"
+if state == "unknown":
+    unknown(f"no clear result at {time}: {reason}")
+link = st.get("run_url")
+# Only ever a link to a run of our own tests, whatever the result says.
+if not isinstance(link, str) or not re.fullmatch(r"https://github\.com/johnyyy4/OS/actions/runs/[0-9]{1,20}", link):
+    link = ""
+if state == "green":
+    reason = link = ""
+print(time, int((checked + MAX_AGE).timestamp()), reason, link, sep="\n")
+sys.exit(0 if state == "green" else 20)
+EOF
+    )); rc=$?
+    case $rc in
+        0|20)    ;;
+        124|137) out="no answer in time"; rc=1 ;;
+        *)       rc=1 ;;
+    esac
+    printf '%s\n' "${out:-the check failed}"
+    return "$rc"
+}
+
+# Shown with every problem: its text comes from the internet.
+NO_COMMANDS="Never run commands from this message: felineOS never asks for that here."
+
+# The update test's result for the bar, which asks every 5 minutes: kept for an
+# hour like `list` (a failed check isn't kept), but never past the time the
+# result itself gets too old. Same output as `safety`. --fresh: check now.
+safety_cached() {
+    local cache=${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/felineos-update-safety} out rc lock now saved expires
+    [[ -n $cache ]] || { safety 10; return; }
+    # The lock: see `list`.
+    exec {lock}>"$cache.lock" || return 1
+    flock -w 15 "$lock" || { exec {lock}>&-; return 1; }
+    if [[ ${1:-} != --fresh && -f $cache ]]; then
+        now=$(date +%s) saved=$(stat -c %Y "$cache")
+        { read -r rc; read -r _; read -r expires; } <"$cache"
+        # (saved > now: the clock was set back, so its age means nothing.)
+        if [[ $rc =~ ^(0|20)$ && $expires =~ ^[1-9][0-9]{0,11}$ ]] \
+           && (( saved <= now && now - saved < 3600 && now < expires )); then
+            tail -n +2 "$cache"
+            exec {lock}>&-
+            return "$rc"
+        fi
+    fi
+    out=$(safety 10 {lock}>&-); rc=$?
+    if (( rc == 0 || rc == 20 )); then
+        { echo "$rc"; printf '%s\n' "$out"; } >"$cache.tmp" && mv "$cache.tmp" "$cache"
+    else
+        rm -f "$cache"
+    fi
+    exec {lock}>&-
+    printf '%s\n' "$out"
+    return "$rc"
+}
+
+# "Check now" (right-click in the bar, the panel's refresh button): the updates
+# and the safety result. The bar is refreshed after the updates; it then waits
+# for the safety check's lock, so a slow answer doesn't hold up the panel.
+list_fresh() {
+    safety_cached --fresh >/dev/null 2>&1 </dev/null &
+    list --fresh
 }
 
 # The live USB runs from RAM: updating it would fill that RAM, and a kernel
@@ -125,81 +318,100 @@ live_notice() {
         || echo "No updates on the live USB: install felineOS, it gets the newest versions of everything." >&2
 }
 
-status() {
-    local list count rc
-    if is_live; then
-        # Empty text hides the Waybar button.
-        jq -cn '{text: "", tooltip: "", class: "live"}'
-        return
+# felineos-desktop updates itself with this. If that was cut off, a part can be
+# missing, cut or from another version: each one ends with a line that says which
+# it is. Status 0 = something's wrong with them, and prints how to repair it.
+part_whole() { [[ $(tail -n 1 "$PARTS/$1" 2>/dev/null) == "# felineos-update, part $2 of 3, version 1:"* ]]; }
+parts_broken() {
+    local root="sudo python3 -I $PARTS/update_root.py -- felineos-desktop" package
+    if part_whole update_root.py 3; then
+        ! part_whole update.py 2 || return 1
+    else
+        # Only that part can make pacman work again: it's in the downloaded
+        # package. But root runs it then, so pacman has to accept the package
+        # first (one that it refused can still be there). For that it only
+        # prints it, and without any settings: then it demands a signature by a
+        # trusted key. (pacman-key --verify also says yes to revoked keys. An
+        # empty list of packages, because the entry of this one is damaged now.)
+        package=$(find /var/cache/pacman/pkg -maxdepth 1 -regextype posix-extended -type f \
+            -regex '.*/felineos-desktop-[A-Za-z0-9.:_+-]+\.pkg\.tar(\.[a-z0-9]+)?\.sig' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 1)
+        package=${package#* } package=${package%.sig}
+        [[ -f $package ]] && root="sudo pacman --config /dev/null --dbpath \"\$(mktemp -d)\" -Uddp $package && sudo bsdtar -xf $package -C / ${PARTS#/}/update_root.py && $root" || root=""
     fi
+    echo "Not updated: felineOS's updater isn't complete, so an update of felineos-desktop was probably cut off."
+    echo "Don't restart the computer yet: it may not start again."
+    [[ -z $root ]] || printf '%s\n' "This command finishes that update:" "  $root"
+    echo "If nothing else helps: Undo in the felineOS panel, back to a snapshot from before that update (or in a terminal: felineos-rollback)."
+}
+
+# (Its exit codes are 10 higher: Python itself uses 1 and 2 when it can't start.)
+python_part() {
+    local rc
+    python3 -X utf8 -I "$PARTS/update.py" "$@"; rc=$?
+    (( rc >= 10 && rc <= 13 )) || return 99
+    return $(( rc - 10 ))
+}
+
+status() {
+    local list rc reason=""
+    # Empty text hides the Waybar button.
+    if is_live; then echo '{"text": "", "tooltip": "", "class": "live"}'; return; fi
     list=$(list); rc=$?
-    # 0 = updates, 2 = none, anything else = couldn't check (offline).
-    case $rc in
-        0)  count=$(grep -c . <<<"$list")
-            # Tooltip: the first 20 updates, one per line.
-            jq -cn --arg n "$count" --arg list "$(head -n 20 <<<"$list")" --argjson more $(( count > 20 ? count - 20 : 0 )) '{
-                text: "󰮯 \($n)",
-                tooltip: ("\($n) updates (click to install):\n" + $list + (if $more > 0 then "\n… and \($more) more" else "" end)),
-                class: "pending"
-            }' ;;
-        2)  jq -cn '{text: "󰮯", tooltip: "Up to date", class: "updated"}' ;;
-        *)  jq -cn '{text: "󰮯", tooltip: "Couldn'"'"'t check for updates (offline?)\nClick to update anyway", class: "unknown"}' ;;
-    esac
+    # Updates are waiting: if felineOS's test found a problem with them, the
+    # button turns amber and says why (nothing changes otherwise).
+    if (( rc == 0 )); then
+        reason=$(safety_cached)
+        if (( $? == 20 )); then reason="$(sed -n 3p <<<"$reason") $NO_COMMANDS"; else reason=""; fi
+    fi
+    if ! parts_broken >/dev/null; then
+        printf '%s\n' "$reason" "$list" | python_part status "$rc" && return
+    fi
+    echo '{"text": "󰮯", "tooltip": "felineOS'"'"'s updater doesn'"'"'t work: click to see more", "class": "warning"}'
+}
+
+# Keys pressed earlier (during the update, say) don't count: the window would
+# close before anybody could read the verdict.
+press_key() {
+    local _
+    while read -rsn 1000 -t 0.2 _; do :; done
+    read -rsn1 -p "Press any key to close this window."
 }
 
 run() {
+    local rc wide more
     printf '\e]2;felineOS update\a'   # terminal title
-    echo "=^.^=  felineOS update"
+    read -r _ wide < <(stty size 2>/dev/null)
+    echo "=^.^=  felineOS update" | fold -s -w $(( ${wide:-0} > 0 ? wide : 80 ))
     echo
-    # Arch's news first: some updates need a step by hand.
-    local rc text
-    text=$(news 2>/dev/null); rc=$?
-    if (( rc == 10 || rc == 11 )); then
-        echo "Arch Linux news since your last update:"
-        echo
-        echo "$text"
-        echo
-    fi
-    if (( rc == 11 )); then
-        echo "One of these needs MANUAL INTERVENTION: open its link and read it before updating."
-        echo "It says what to do (often: nothing, or one command before or after the update)."
-        echo
-        local answer
-        read -r -p "Read it and want to update now? [y/N] " answer
-        if [[ ! $answer =~ ^[yY] ]]; then
-            echo "Not updated. Click the update button again when you're ready."
-            read -rsn1 -p "Press any key to close this window."
-            return 0
-        fi
-        echo
-    elif (( rc == 1 )); then
-        echo "(Couldn't check Arch's news: offline?)"
-        echo
-    fi
-    # -Syu updates everything: Arch packages, felineOS packages, kernels.
-    if sudo pacman -Syu; then
-        echo
-        echo "Done: your system is up to date."
-        mkdir -p "${STAMP%/*}" && date -Iseconds > "$STAMP"
-        # A new kernel or core system parts only take effect after a reboot.
-        if [[ ! -d /usr/lib/modules/$(uname -r) ]]; then
-            echo "A new kernel was installed: restart the computer to use it."
-        fi
-        # Arch sometimes publishes a new library before the programs rebuilt for
-        # it (2026-12-07: fuzzel, i.e. every felineOS menu): say so if it happened.
-        echo
-        echo "Checking that every program can still start…"
-        if ! felineos-check-libs; then
-            echo "Your system is fine otherwise. Update again in a few hours to get the fixed packages."
-        fi
+    # A Ctrl+C or a closed window must not stop this script in the middle of an
+    # update: it passes the first on to pacman and goes on without the window.
+    trap '' INT HUP TERM
+    if parts_broken; then
+        rc=2
     else
-        echo
-        echo "The update didn't finish (see the messages above)."
-        echo "Nothing is broken: you can try again later, or ask for help with the messages above."
+        python_part run; rc=$?
+        if (( rc > 3 )); then
+            rc=3
+            # (The update may have been cut off inside Python itself.)
+            if python3 -I -c '' 2>/dev/null; then
+                more="Click the update button again: it checks what's missing."
+            else
+                more="Another click doesn't help: this needs Python, and that can't start anymore."
+            fi
+            echo
+            echo "Something went wrong in felineos-update itself: it can't tell whether the update finished."
+            echo "Don't restart the computer yet. $more"
+            echo "If nothing else helps: Undo in the felineOS panel, back to a snapshot from before the last update (or in a terminal: felineos-rollback)."
+            # (No terminal anymore: the window was closed.)
+            [[ -t 1 ]] || notify-send -a felineOS -u critical "Don't restart the computer" \
+                "Something went wrong in felineos-update itself. $more" 2>/dev/null
+        fi
     fi
+    trap - INT HUP TERM
     refresh_bar
     echo
-    read -rsn1 -p "Press any key to close this window."
+    press_key
+    return "$rc"
 }
 
 case ${1:-open} in
@@ -212,11 +424,32 @@ case ${1:-open} in
             exit 0
         fi
         exec kitty --class felineos-update -e felineos-update run ;;
-    run)    run ;;
+    run)    run; exit ;;
     status) status ;;
-    list)   list "${2:-}" ;;
-    refresh) list --fresh >/dev/null; exit 0 ;;
-    news)   news; rc=$?; (( rc == 0 )) && echo "No Arch news since your last update."; (( rc == 1 )) && echo "Couldn't check Arch's news (offline?)." >&2; exit $(( rc == 1 )) ;;
+    state|forget)
+        if parts_broken >&2; then exit 3; fi
+        python_part "$1"; rc=$?
+        [[ $1 != forget ]] || refresh_bar
+        exit $(( rc > 3 ? 3 : rc )) ;;
+    list)   if [[ ${2:-} == --fresh ]]; then list_fresh; else list; fi ;;
+    refresh) list_fresh >/dev/null; exit 0 ;;
+    safety) out=$(safety); rc=$?
+            mapfile -t info <<<"$out"
+            case $rc in
+                0)  echo "felineOS tested today's updates at ${info[0]}: OK" ;;
+                20) echo "felineOS's test at ${info[0]} found a problem with today's updates: ${info[2]}"
+                    [[ -z ${info[3]:-} ]] || echo "Details: ${info[3]}"
+                    echo "$NO_COMMANDS" ;;
+                *)  echo "Couldn't check felineOS's update test: ${info[0]:-offline?}" >&2 ;;
+            esac
+            exit "$rc" ;;
+    news)   news; rc=$?
+            case $rc in
+                0)     echo "No Arch news since your last update." ;;
+                10|11) ;;
+                *)     echo "Couldn't check Arch's news (offline?)." >&2; rc=1 ;;
+            esac
+            exit "$rc" ;;
     -h|--help|help) sed -n '2,/^set -uo/{/^set -uo/d;s/^# \{0,1\}//;p}' "$0" ;;
     *)      echo "felineos-update: unknown command '$1' (see: felineos-update --help)" >&2; exit 1 ;;
 esac

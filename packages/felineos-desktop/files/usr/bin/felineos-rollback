@@ -4,20 +4,58 @@
 # felineOS takes a snapshot of the system (/) before every pacman change
 # (snapper + snap-pac). Restoring one replaces the system with that snapshot;
 # your files (/home), logs and the package cache are separate and stay as they
-# are. The system you have now is kept as @old-DATE (and as a new snapshot), so
-# a restore can be undone the same way. It takes effect after a restart.
+# are. It takes effect after a restart. The system you have now is kept as
+# @kept-DATE (up to 0.13.1: @old-DATE), and as a new snapshot ("Before
+# restoring"), so a restore can be undone the same way. The next restore deletes
+# that @kept-DATE again, and so does cleanup, but only if the snapshot is still
+# there and has all of it. If not, or if nobody can tell (systems kept by 0.13.1),
+# it can be the only copy of that system: it stays (and takes up space) until you
+# run cleanup with its name.
+#
+# What you change in the system until the restart isn't in the restored one, but
+# in the old one: the first start puts it into that snapshot too. If it can't
+# (the disk is full), every start tries it again, and a message tells the admins
+# after the login.
+#
+# Folders of the system that are btrfs subvolumes of their own (a /games you
+# made like that, /var/lib/ollama, Docker's) aren't in its snapshots: they move
+# to the restored system when it starts for the first time. Three reasons can keep
+# one in the old system: its place in the restored one isn't free, a user can
+# change a folder further up (and could make root move something else), or its path
+# is too long (more than 4096 bytes). Then every start tries it again, and a message
+# tells the admins after the login, until they click it. The old system isn't
+# deleted while it's in there. To get at it (findmnt / shows the PARTITION):
+#   sudo mount -o subvolid=5 PARTITION /mnt     then look in /mnt/@kept-DATE
 #
 # Started from GRUB's "felineOS snapshots" menu (read-only, changes vanish on
-# restart)? Then the first choice is to keep the snapshot you started.
+# restart)? Then the first choice is to keep the snapshot you started. (There's
+# no "Before restoring" then: the system you had is only kept as @kept-DATE.)
 #
 # Usage:
 #   felineos-rollback            menu (the panel's Undo button, Settings)
 #   felineos-rollback list       the snapshots you can restore
-#   felineos-rollback to N       restore snapshot N (root; the menu uses pkexec)
-#   felineos-rollback cleanup    delete the kept old systems (@old-*) (root)
+#   felineos-rollback to N       restore snapshot N (root; the menu uses pkexec).
+#                                Not while an update is being installed
+#   felineos-rollback cleanup    delete the kept old systems (root), but none that
+#                                can be the only copy: it says which, and why
+#   felineos-rollback cleanup NAME   delete only this one (@kept-DATE), also if
+#                                it's the only copy
 set -euo pipefail
+umask 022       # (pkexec keeps the caller's: with 000, everybody could write into what root runs)
 
-TOP=/run/felineos-rollback   # the whole btrfs file system, mounted for a moment
+RUN=/run/felineos-rollback   # only root may look into this folder
+TOP=$RUN/top                 # the whole btrfs file system, mounted for a moment
+RESTORED=$RUN.restored       # there from a restore until the restart (/run is empty after one)
+TRIED=$RUN.tried             # there once this start has run `felineos-rollback finish`
+LEFT=$RUN.left               # what that had to leave in an old system, a message per line
+ETC=/etc/systemd             # here a restored system has two units (see add_finish):
+FINISH=felineos-rollback-finish     # they run `felineos-rollback finish` and `tell`
+NOTE=$TOP/$FINISH.ro         # there while a read-only subvolume is being moved (see set_ro)
+FOUND=$RUN/found             # what a search found: read from a file, that's a lot faster for bash than from a pipe
+THEIRS=$RUN/theirs           # the folders where it stopped, because users can change them (see near)
+NONE="no snapshot is known to have it"    # why an old system stays, if another try can't change that (see renew)
+MANY=2000000                 # a list of subvolumes with more bytes than that isn't read to its end: users can make any number of them
+deadline=''                  # when the searches through users' folders have to end (see nested)
 
 die() {
     echo "felineos-rollback: $*" >&2
@@ -25,6 +63,21 @@ die() {
     exit 1
 }
 notify() { notify-send -a "Restore" "$@" 2>/dev/null || true; }
+warn() { echo "WARNING: $*" >&2; }      # (the menu shows these lines)
+
+# Text that others made up, without what a terminal or a menu would obey instead of
+# showing it: control characters (there are some from 128 on, too), and those that
+# turn the direction of the text around or break the line. (Byte by byte, because
+# with LC_ALL=C these letters are nothing but bytes.)
+plain() {  # plain TEXT
+    local LC_ALL=C text=$1
+    text=${text//[[:cntrl:]]/ }
+    text=${text//$'\xc2'[$'\x80'-$'\x9f']/ }              # U+0080 to 9F
+    text=${text//$'\xd8\x9c'/ }                           # U+061C
+    text=${text//$'\xe2\x80'[$'\x8e\x8f\xa8'-$'\xae']/ }   # U+200E, 200F, 2028 to 202E
+    text=${text//$'\xe2\x81'[$'\xa6'-$'\xa9']/ }          # U+2066 to 2069
+    printf '%s\n' "$text"
+}
 
 # The snapshot this system was started from (GRUB's snapshot menu), or "".
 booted_snapshot() {
@@ -48,123 +101,998 @@ describe() {
     esac
 }
 
+# "NUMBER<TAB>TYPE<TAB>DATE<TAB>DESCRIPTION" of every snapshot worth restoring,
+# newest first. (Also one whose date can't be read, and the older ones after it.)
+rows_from_snapper() {
+    snapper --jsonout -c root list 2>/dev/null | jq -r '
+        [.root[] | select(.number > 0 and (.type == "pre" or .type == "single"))]
+        | sort_by(.number) | reverse | .[]
+        | [.number, .type,
+           (try (.date | strptime("%Y-%m-%d %H:%M:%S") | strftime("%a %d %b %H:%M")) catch "unknown date"),
+           ((.description // "") | gsub("[[:cntrl:]\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]"; " "))] | @tsv'     # (see plain)
+}
+# The same from the file snapper keeps next to each snapshot. In a started
+# snapshot it refuses to work: / isn't btrfs there, but a layer on top of it.
+rows_from_files() {
+    local file text n type when desc
+    tag() { [[ $text != *"<$1>"* ]] || { local v=${text#*"<$1>"}; echo "${v%%"</$1>"*}"; }; }
+    for file in /.snapshots/[1-9]*/info.xml; do
+        { text=$(<"$file"); } 2>/dev/null || continue
+        n=${file%/*} n=${n##*/} type=$(tag type)
+        [[ $n =~ ^[0-9]+$ && ( $type == pre || $type == single ) ]] || continue
+        when=$(LC_ALL=C date -d "$(tag date) UTC" "+%a %d %b %H:%M" 2>/dev/null) || when="unknown date"
+        desc=$(tag description)
+        desc=${desc//&lt;/<} desc=${desc//&gt;/>} desc=${desc//&amp;/\&}
+        printf '%s\t%s\t%s\t%s\n' "$n" "$type" "$when" "$(plain "$desc")"
+    done | sort -rn
+}
+
 # "NUMBER<TAB>LABEL" for every snapshot worth restoring, newest first: the
 # state before each package change ("pre") and single ones (the install).
 list() {
-    local n type when desc
+    local n type when desc rows
     command -v snapper >/dev/null && [[ -d /.snapshots ]] \
         || die "No snapshots here (the live USB, or a system without snapper)."
+    # (A list that can't be read must not look like "no snapshots yet".)
+    if [[ -n $(booted_snapshot) ]]; then
+        rows=$(rows_from_files) && [[ -n $rows ]] \
+            || die "Can't list the other snapshots while a snapshot is running."
+    else
+        rows=$(rows_from_snapper) || [[ -n $rows ]] || die "Couldn't read the list of snapshots."
+    fi
     while IFS=$'\t' read -r n type when desc; do
+        [[ -n $n ]] || continue
         if [[ $type == pre ]]; then
             desc=$(describe "$desc")
-            printf '%s\tBefore %s  ·  %s\n' "$n" "${desc:0:60}" "$when"
-        else
-            printf '%s\t%s  ·  %s\n' "$n" "${desc:-Snapshot}" "$when"
+            desc="Before ${desc:0:60}"
         fi
-    done < <(snapper --jsonout -c root list 2>/dev/null | jq -r '
-        [.root[] | select(.number > 0 and (.type == "pre" or .type == "single"))]
-        | sort_by(.number) | reverse | .[]
-        | [.number, .type, (.date | strptime("%Y-%m-%d %H:%M:%S") | strftime("%a %d %b %H:%M")),
-           ((.description // "") | gsub("[\t\n]"; " "))] | @tsv')
+        printf '%s\t%s  ·  %s  ·  #%s\n' "$n" "${desc:-Snapshot}" "$when" "$n"
+    done <<<"$rows"
 }
 
 # --- the restore itself (root) -------------------------------------------------
-cleanup_mount() { umount "$TOP" 2>/dev/null || true; rmdir "$TOP" 2>/dev/null || true; }
+cleanup_mount() { umount "$TOP" 2>/dev/null || true; rmdir "$TOP" 2>/dev/null || true; rm -f -- "$FOUND" "$THEIRS"; }
 
-mount_top() {
+mount_top() {  # mount_top MOUNTPOINT (of any subvolume of that file system)
     local src
-    src=$(findmnt -no SOURCE /.snapshots) || die "/.snapshots isn't mounted: not a felineOS btrfs layout."
+    install -d -m 700 "$RUN"    # (else anybody could hold the lock, or keep all of it mounted)
+    exec 9>"$RUN/lock"
+    flock -n 9 || die "Another restore or cleanup is still running: try again in a moment."
+    src=$(findmnt -no SOURCE "$1") || die "$1 isn't mounted: not a felineOS btrfs layout."
     src=${src%%\[*}   # /dev/sda3[/@snapshots] -> /dev/sda3
-    [[ $(findmnt -no FSTYPE /.snapshots) == btrfs ]] || die "/.snapshots isn't btrfs."
+    [[ $(findmnt -no FSTYPE "$1") == btrfs ]] || die "$1 isn't btrfs."
     mkdir -p "$TOP"
     trap cleanup_mount EXIT
     mount -o subvolid=5 "$src" "$TOP"
     [[ -d $TOP/@ && -d $TOP/@snapshots ]] || die "Unknown btrfs layout (no @ and @snapshots)."
 }
 
-# Delete kept old systems (with the subvolumes systemd made inside them).
-delete_old() {  # delete_old [KEEP]
-    local d
-    for d in "$TOP"/@old-*; do
-        [[ -d $d && ${d##*/} != "${1:-}" ]] || continue
-        btrfs subvolume delete -R "$d" >/dev/null && echo "Deleted the old system ${d##*/}"
+# Is PATH a subvolume itself? (Its top folder always has this number. A link never
+# does.)
+is_subvol() { [[ $(stat -c %i -- "$1" 2>/dev/null) == 256 ]]; }
+# The btrfs ID of the subvolume at PATH; fails if it can't be read.
+subvol_id() {  # subvol_id PATH
+    local id
+    id=$(btrfs inspect-internal rootid "$1") && [[ $id =~ ^[0-9]+$ ]] && echo "$id"
+}
+# The UUID of the subvolume at PATH: unlike its ID, or snapper's number, it's never
+# used again for another one. (btrfs prints it first. What it does after that can
+# fail, see nested.)
+uuid_of() {  # uuid_of PATH
+    { btrfs subvolume show "$1" 2>/dev/null || true; } \
+        | awk '$1 == "UUID:" && $2 ~ /^[0-9a-f-]+$/ { print $2; found = 1; exit } END { exit !found }'
+}
+# The one this system runs from. (Its name doesn't tell: a restore renames it.
+# Started from a snapshot, / isn't btrfs but a layer on top of that snapshot.)
+running_id() {
+    local booted
+    booted=$(booted_snapshot)
+    if [[ -n $booted ]]; then subvol_id "$TOP/@snapshots/$booted/snapshot"; else subvol_id /; fi
+}
+
+# Is a restore waiting for its restart? Then the system that's running isn't @.
+restore_waiting() {
+    local running next
+    [[ ! -e $RESTORED ]] || return 0
+    [[ -z $(booted_snapshot) ]] || return 1     # (never runs from @: only RESTORED tells)
+    running=$(running_id) && next=$(subvol_id "$TOP/@") \
+        || die "Couldn't find out which system is running. Nothing was changed."
+    [[ $running != "$next" ]]
+}
+
+# Is an update being installed? Then the system is halfway between two states, and
+# "Before restoring" would be too. (The same signs as in felineos-power, which has
+# them only since 0.14: felineos-update blocks a shutdown, or a pacman that root
+# started has its lock. Another user's program doesn't count: it can call itself
+# anything.)
+updating() {
+    systemd-inhibit --list --json=short 2>/dev/null | jq -e --arg me "${PKEXEC_UID:-${SUDO_UID:-$UID}}" \
+        'any(.[]; .who == "felineOS update" and (.uid | . == 0 or tostring == $me))' >/dev/null 2>&1 \
+        || { [[ -e /var/lib/pacman/db.lck ]] && pacman_runs; }
+}
+# (sudo belongs to root as well while it asks for a password, and a user can call it by
+# the name of pacman. Which program it really is only root can see: for others it
+# counts. An update can replace pacman while it runs, then it's "deleted".)
+pacman_runs() {
+    local pid exe
+    for pid in $(pgrep -r D,R,S,T -U 0 -x pacman); do
+        exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || [[ -e /proc/$pid ]] || continue
+        [[ -n $exe && $exe != /usr/bin/pacman && $exe != "/usr/bin/pacman (deleted)" ]] || return 0
+    done
+    return 1
+}
+
+# The kept old systems, newest first. Up to 0.13.1 a restore called them @old-DATE,
+# and that version deletes everything with such a name, your data in it too. It
+# still runs in a snapshot from back then, when that's started from GRUB's menu: so
+# now they have a name that it doesn't know. Only what a restore names like that
+# counts: anything else (a folder of yours, a link) isn't ours to touch. Fails if one
+# of them can't be read: that doesn't mean that there's none.
+old_systems() {
+    local d inode names=''
+    for d in "$TOP"/@{old,kept}-*; do
+        [[ ${d##*/} =~ ^@(old|kept)-[0-9]{8}-[0-9]{6}$ ]] || continue
+        inode=$(stat -c %i -- "$d") || { warn "couldn't read the old system ${d##*/}: nothing is done with it"; return 1; }
+        [[ $inode != 256 ]] || names+=${d##*/}$'\n'
+    done
+    printf '%s' "$names" | sort -t- -k2 -r      # (by the DATE)
+}
+
+# --- your data in subvolumes inside the system ---
+# No snapshot has what's in them, so there's only one of each: they have to come
+# along to the restored system, and may never be deleted with an old one.
+
+# The subvolumes inside system NAME, each one before those inside it, in the array
+# `inside`. (Users make subvolumes too: anywhere, with any name, any number of them.)
+# This one asks btrfs, that takes no time. But one path that's too long, anywhere in
+# the file system, makes its list fail as a whole, and a name with a line break in it
+# looks like two of them. So the list only counts if every line is understood, nothing
+# is in it twice, and everything it says about this system really is a subvolume.
+unlisted=''             # (that takes too long here: not asked again in this run)
+listed() {  # listed NAME
+    local real
+    [[ -z $unlisted ]] || return 1
+    if timeout --foreground 10 btrfs subvolume list "$TOP" 2>/dev/null | NAME=$1 MANY=$MANY LC_ALL=C awk '
+        !sub(/^ID [0-9]+ gen [0-9]+ top level [0-9]+ path /, "") || seen[$0]++ { odd = 1; exit }
+        (bytes += length($0)) > ENVIRON["MANY"] + 0 { odd = 1; exit }
+        $0 == ENVIRON["NAME"] { found = 1 }
+        index($0, ENVIRON["NAME"] "/") == 1 { printf "%s%c", substr($0, length(ENVIRON["NAME"]) + 2), 0 }
+        END { exit odd || !found }' | LC_ALL=C sort -z >"$FOUND"; then
+        mapfile -d '' -t inside <"$FOUND"
+        (( ${#inside[@]} )) || return 0
+        real=$(printf '%s\0' "${inside[@]/#/$TOP/$1/}" | find -files0-from - -maxdepth 0 -inum 256 -printf x 2>/dev/null) \
+            && [[ ${#real} == "${#inside[@]}" ]]
+    else
+        [[ ${PIPESTATUS[0]} != 124 ]] || unlisted=1
+        return 1
+    fi
+}
+# Without that list: look at the folders, the top one of a subvolume always has the
+# number 256. How long that takes mustn't be up to users. So for what can move, this
+# looks into those that only root can change (OURS), and then at what's directly in
+# the ones where it stopped (THEIRS): what's further down in there stays anyway, see
+# fits. Fails if there can be more, `inside` has what it did find. (Not what's inside
+# another one: that comes along with it. And on a hard disk all of root's folders can
+# take longer than the first start has: that's told, and the next start tries again.)
+near() {  # near NAME ours|theirs
+    local more=0
+    if [[ $2 == ours ]]; then
+        find "$TOP/$1" -xdev -ignore_readdir_race -mindepth 1 \( -inum 256 -print0 \
+            -o -type d \( ! -uid 0 -o -perm /022 \) -fprint0 "$THEIRS" -prune \) >"$FOUND" || more=1
+    else
+        timeout --foreground 20 find -files0-from "$THEIRS" -xdev -ignore_readdir_race \
+            -mindepth 1 -maxdepth 1 -inum 256 -print0 | cut_off || more=1
+    fi
+    found "$1" || more=1
+    return "$more"
+}
+# Write the list that comes in into FOUND, but no more than MANY bytes of it. Fails if
+# there can be more. (A program that has written all of it doesn't notice that nobody
+# reads the end: so its size has to tell.)
+cut_off() { head -c "$MANY" >"$FOUND" && (( $(stat -c %s "$FOUND") < MANY )); }
+# Put what's in FOUND into `inside`. (Its end can be missing, in the middle of a path:
+# so the last one only counts if something comes after it.)
+found() {  # found NAME
+    inside=()
+    echo >>"$FOUND" && mapfile -d '' -t inside <"$FOUND" || return 1
+    unset 'inside[-1]'
+    inside=("${inside[@]#"$TOP/$1/"}")
+}
+# All of them, for a message, and before something is deleted. That does go through the
+# users' folders: so all searches like this in one run get 30 seconds together (the
+# first start has 2 minutes, and by then it has moved what can move). Fails if there can
+# be more than what `inside` has. (One with too long a path can't be reached: what's
+# inside it stays where it is, together with it.)
+nested() {  # nested NAME
+    local all=() level=("$TOP/$1") path more=0
+    ! listed "$1" || return 0
+    : "${deadline:=$(( SECONDS + 30 ))}"
+    while (( ${#level[@]} && ! more )); do
+        (( deadline > SECONDS )) || { more=1; break; }
+        # (Without its messages: they can be about thousands of folders that a user keeps
+        # renaming. That it failed is what counts, and that gets told.)
+        printf '%s\0' "${level[@]}" | timeout --foreground "$(( deadline - SECONDS ))" \
+            find -files0-from - -xdev -ignore_readdir_race -mindepth 1 -inum 256 -print0 2>/dev/null \
+            | cut_off || more=1
+        found "$1" || more=1
+        all+=("${inside[@]}") level=()
+        for path in "${inside[@]}"; do [[ ! -d $TOP/$1/$path ]] || level+=("$TOP/$1/$path"); done
+    done
+    inside=("${all[@]}")
+    return "$more"
+}
+# systemd makes these two in every system. Empty, there's nothing to lose.
+idle() {  # idle NAME PATH
+    [[ $2 == var/lib/machines || $2 == var/lib/portables ]] && [[ -z $(ls -A -- "$TOP/$1/$2" 2>&1) ]]
+}
+# What would be lost together with system NAME, a /PATH each, in the array `data`. Fails
+# if there can be more than that.
+data_in() {  # data_in NAME
+    local inside=() path more=0
+    data=()
+    nested "$1" || more=1
+    for path in "${inside[@]}"; do
+        idle "$1" "$path" || data+=("/$path")
+    done
+    return "$more"
+}
+# Such paths for a message: three at most, and none of them long. Users make these
+# names up: with %q an odd one looks the way you'd type it, so it can't pass for a
+# part of the message.
+some() {  # some /PATH...
+    local path text=''
+    for path in "${@:1:3}"; do
+        (( ${#path} <= 60 )) || path=${path:0:40}...${path: -15}
+        printf -v path '%q' "$path"
+        text+=${text:+, }$(plain "$path")
+    done
+    (( $# <= 3 )) || text+=" and $(( $# - 3 )) more"
+    echo "$text"
+}
+# What stays in the old system NAME, in words: a line for each reason (they're in
+# the caller's `whys`).
+what_stays() {  # what_stays NAME /PATH...
+    local name=$1 path why these
+    local -A reasons=()
+    shift
+    for path; do reasons[${whys[$path]}]=1; done
+    for why in "${!reasons[@]}"; do
+        these=()
+        for path; do [[ ${whys[$path]} != "$why" ]] || these+=("$path"); done
+        echo "$(some "${these[@]}") left in $name: $why. More: felineos-rollback --help"
     done
 }
 
-# Keep GRUB's snapshot menu from listing the kept @old-* systems: they have no
-# snapper info, so grub-btrfs shows them as type "N/A" (every real snapshot here
-# is snapper's).
-grub_ignore_old() {  # grub_ignore_old ROOT
-    local f=$1/etc/default/grub-btrfs/config
-    [[ -f $f ]] && ! grep -q '^GRUB_BTRFS_IGNORE_SNAPSHOT_TYPE=' "$f" || return 0
-    echo 'GRUB_BTRFS_IGNORE_SNAPSHOT_TYPE=("N/A")  # felineos-rollback: hide @old-*' >>"$f"
+# (No program for each of them, here and in what follows: there can be thousands, and
+# the first start has 2 minutes.)
+empty() {  # empty FOLDER
+    local in
+    shopt -s nullglob dotglob
+    in=("$1"/*)
+    shopt -u nullglob dotglob
+    (( ! ${#in[@]} ))
+}
+declare -A roots=()     # folder -> can only root change it? (Looked up once.)
+only_roots() {
+    if [[ -z ${roots[$1]:-} ]]; then
+        roots[$1]=no
+        [[ -z $(find "$1" -maxdepth 0 -type d -uid 0 ! -perm /022 2>/dev/null) ]] || roots[$1]=yes
+    fi
+    [[ ${roots[$1]} == yes ]]
+}
+# Is the place of subvolume PATH of system FROM free in system TO (an empty
+# folder, or nothing)? And are both ways there safe? With a link on the way, or a
+# folder that a user can swap for one, root would move something else, or to
+# somewhere else. (The last folder may be a user's: it's in one that only root
+# can change, so it can't be swapped, and what's in it is theirs.) If not, the
+# caller's variable `why` gets the reason. Or it needs no place: it's in one of
+# those that move already (the caller's `along`), then this returns 2.
+fits() {  # fits FROM TO PATH
+    local from=$TOP/$1 to=$TOP/$2 rest=$3 dir='' way long=''
+    [[ -d $from/$3 ]] || long="its path is too long"        # (it is there, but nobody can open it by this name)
+    while [[ $rest == */* ]]; do
+        dir+=/${rest%%/*} rest=${rest#*/}
+        [[ -z ${along[$dir]:-} ]] || return 2
+        for way in "$from$dir" "$to$dir"; do
+            [[ $way == "$from$dir" || -e $way || -L $way ]] || continue     # (move_to makes it)
+            why=${long:-"its place isn't free"}
+            [[ -d $way && ! -L $way ]] || return 1
+            why=${long:-"a user can change its folder"}
+            [[ $rest != */* ]] || only_roots "$way" || return 1
+        done
+    done
+    why=${long:-"its place isn't free"}
+    [[ -z $long ]] || return 1
+    [[ ! -e $to/$3 && ! -L $to/$3 ]] || { [[ -d $to/$3 && ! -L $to/$3 ]] && empty "$to/$3"; }
+}
+# Go to PATH, but not through a link. What's in a user's folder can be something
+# else a moment later: so whatever has to be about one subvolume, look or change,
+# is done from inside it.
+into() { cd -- "$1" 2>/dev/null && [[ $(pwd -P) == "$1" ]]; }
+# A read-only subvolume can't leave its folder: it's made writable for the move. A
+# power cut must not leave it like that, so its ID and path are noted before.
+# Make subvolume ID, which should be at PATH, read-only or writable.
+set_ro() {  # set_ro PATH ID true|false
+    (into "$1" && [[ $(subvol_id .) == "$2" ]] && btrfs property set -ts . ro "$3")
+}
+# After the move, or in the next run after a power cut: read-only again, wherever
+# it is now.
+read_only_again() {
+    local id path name names
+    { IFS= read -r id && IFS= read -r -d '' path; } 2>/dev/null <"$NOTE" || { rm -f -- "$NOTE"; return 0; }
+    names=$(old_systems) || return 1
+    for name in @ $names; do
+        (into "$TOP/$name/$path" && [[ $(subvol_id .) == "$id" ]]) || continue
+        set_ro "$TOP/$name/$path" "$id" true || return 1
+    done
+    rm -f -- "$NOTE"
+}
+# The folders that PATH of system FROM is in can be newer than system TO: make them
+# there like the old ones.
+make_folders() {  # make_folders FROM TO PATH
+    local from=$TOP/$1 to=$TOP/$2 rest=$3 dir='' new
+    while [[ $rest == */* ]]; do
+        dir+=/${rest%%/*} rest=${rest#*/} new=$to$dir.$FINISH
+        [[ -d $to$dir ]] || { mkdir -p -- "$new" && chown --reference="$from$dir" -- "$new" \
+            && chmod --reference="$from$dir" -- "$new" \
+            && getfacl -cnp -- "$from$dir" | setfacl --set-file=- -- "$new" \
+            && mv -T -- "$new" "$to$dir"; } || return 1
+    done
+}
+# Move it there. That's a single step for btrfs: also after a power cut it's in
+# one of the two systems, whole.
+move_to() {  # move_to FROM TO PATH
+    local from=$TOP/$1 to=$TOP/$2 err id moved=''
+    make_folders "$@" || return 1
+    # An empty folder gives way by itself; an empty subvolume doesn't.
+    ! is_subvol "$to/$3" || rmdir -- "${to:?}/${3:?}" || return 1
+    err=$(mv --no-copy -T -- "$from/$3" "$to/$3" 2>&1) && return 0
+    id=$(into "$from/$3" && [[ $(btrfs property get -ts . ro 2>/dev/null) == ro=true ]] && subvol_id .) \
+        || { echo "$err" >&2; return 1; }
+    printf '%s\n%s\0' "$id" "$3" >"$NOTE" && sync -- "$NOTE" \
+        && set_ro "$from/$3" "$id" false && mv --no-copy -T -- "$from/$3" "$to/$3" && moved=1
+    read_only_again && [[ -n $moved ]]
+}
+# Move all of these. First those in folders that only root can change: of the others
+# there can be any number, users make them. And all in one folder at once, else
+# thousands of them take minutes. Fails if one of them couldn't be moved.
+carry() {  # carry FROM TO PATH...
+    local from=$1 to=$2 paths=("${@:3}") dirs=() dir turn i path these moved failed=0
+    local -A in=()
+    for i in "${!paths[@]}"; do
+        dir=/${paths[i]} dir=${dir%/*}/
+        [[ -n ${in[$dir]:-} ]] || dirs+=("$dir")
+        in[$dir]+=" $i"
+    done
+    for turn in root users; do
+        for dir in "${dirs[@]}"; do
+            if only_roots "$TOP/$from${dir%/}"; then [[ $turn == root ]]; else [[ $turn == users ]]; fi || continue
+            these=() moved=()
+            for i in ${in[$dir]}; do these+=("${paths[i]}"); done
+            # (One that doesn't move like this gets another try below, and there it's said why.)
+            if (( ${#these[@]} > 1 )) && make_folders "$from" "$to" "${these[0]}"; then
+                printf '%s\0' "${these[@]/#/$TOP/$from/}" | xargs -0 mv --no-copy -t "$TOP/$to$dir" -- 2>/dev/null || true
+            fi
+            for path in "${these[@]}"; do
+                if [[ ! -e $TOP/$from/$path ]] || move_to "$from" "$to" "$path"; then moved+=("/$path"); else failed=1; fi
+            done
+            (( ! ${#moved[@]} )) || echo "Moved back from $from: $(some "${moved[@]}")"
+        done
+    done
+    return "$failed"
+}
+# Write TEXT into LEFT, for `tell`. The names in it can be those of another user's
+# folders: only admins may read it. (If that group can't be set, only root.)
+leave() {  # leave TEXT
+    install -m 600 /dev/null "$LEFT" && printf '%s\n' "$1" >"$LEFT" || return 1
+    chgrp wheel "$LEFT" && chmod 640 "$LEFT" || true
+}
+# Move those of `inside`, subvolumes of the old system NAME, that can come along to @.
+come_along() {  # come_along NAME
+    local path fit why moves=()
+    local -A along=()
+    for path in "${inside[@]}"; do
+        fit=0
+        fits "$1" @ "$path" || fit=$?
+        if (( fit == 2 )); then
+            continue
+        elif idle "$1" "$path"; then
+            (( fit )) || move_to "$1" @ "$path" 2>/dev/null || true
+        elif (( ! fit )); then
+            along[/$path]=1 moves+=("$path")
+        fi
+    done
+    carry "$1" @ "${moves[@]}"
+}
+declare -A unsaved=()   # old system -> why nothing else has what was changed in it until the restart
+# Bring everything that's still in the kept old systems to its place in @, from
+# the newest one first. Then put what was changed in them until the restart into their
+# snapshots. Fails if something couldn't be moved though its place is free, or if there
+# can be more than what was found.
+bring_back() {
+    local names name inside=() why rc failed=0
+    read_only_again || failed=1
+    names=$(old_systems) || return 1
+    for name in $names; do
+        if listed "$name"; then
+            come_along "$name" || failed=1
+        else
+            near "$name" ours || failed=1
+            come_along "$name" || failed=1
+            near "$name" theirs || failed=1
+            come_along "$name" || failed=1
+        fi
+    done
+    # (Your data first: this can take long, and the first start has a time limit.)
+    for name in $names; do
+        [[ -e $TOP/$FINISH.$name ]] || continue
+        rc=0
+        renew "$name" once || rc=$?
+        case $rc in
+            1) unsaved[$name]=$why ;;
+            2) echo "$name is in its snapshot, but $why: the next cleanup or restore tries it again" >&2 ;;
+        esac
+    done
+    return "$failed"
+}
+# What's only in the old systems now, and why? That's noted for the desktop: a line for
+# each reason, with a title and a tab before it if it isn't about your data. If there's
+# nothing, and nothing has FAILED (1, else 0), the units that look for it at every start
+# have done their job. (What counts is what's in there now, not what was tried.)
+take_stock() {  # take_stock FAILED
+    local names name data=() path why left='' failed=$1 units=$TOP/@$ETC again next
+    local -A along=() whys
+    names=$(old_systems) || return 1
+    again="The next start tries it again"
+    [[ -e $units/system/$FINISH.service ]] || again="The next cleanup tries it again"
+    for name in $names; do
+        whys=()
+        if ! data_in "$name"; then
+            failed=1
+            left+="couldn't look everywhere in $name, more of it can be in there. $again. More: felineos-rollback --help"$'\n'
+        fi
+        for path in "${data[@]}"; do
+            if fits "$name" @ "${path#/}"; then why="it couldn't be moved"; fi
+            whys[$path]=$why
+        done
+        (( ! ${#data[@]} )) || left+=$(what_stays "$name" "${data[@]}")$'\n'
+        next=$again
+        [[ ${unsaved[$name]:-} != "$NONE" ]] || next="To delete it: sudo felineos-rollback cleanup $name"
+        [[ -z ${unsaved[$name]:-} ]] \
+            || left+="Your last changes aren't in a snapshot"$'\t'"What you changed until the restart is only in $name: ${unsaved[$name]}. $next. More: felineos-rollback --help"$'\n'
+    done
+    if [[ -n $left ]]; then
+        printf '%s' "${left//$'\t'/: }" >&2
+        leave "${left%$'\n'}" || failed=1
+    elif (( ! failed )); then
+        # (On the disk first: a power cut must not undo a move that nothing repeats.)
+        sync -f "$TOP" && rm -f -- "$units/system/sysinit.target.wants/$FINISH.service" "$units"/user/{default,graphical-session}.target.wants/"$FINISH.service" \
+            "$units"/{system,user}/"$FINISH.service" "$units/system/$FINISH.sh" "$LEFT" || failed=1
+    fi
+    return "$failed"
+}
+
+# bring_back at the first start of a restored system, before anything can use
+# those places, or make an empty folder there. Not at the restore itself: the old
+# system runs until the restart, and needs them where they are. And no power cut
+# can come between you and your data: the unit that runs this is in the restored
+# system before that takes the place of the old one, and it's only removed when
+# everything is moved.
+finish() {
+    local failed=0
+    [[ $EUID -eq 0 ]] || die "systemd runs this as root at the first start after a restore."
+    : >"$TRIED"
+    # Snapshots can have that unit too. One started from GRUB's menu isn't @.
+    [[ -z $(booted_snapshot) ]] || return 0
+    # (This stays if anything stops it before it knows better.)
+    leave "couldn't get to all of it in the old systems (@kept-DATE). The next start tries it again. More: felineos-rollback --help" || true
+    mount_top /
+    if restore_waiting; then rm -f -- "$LEFT"; die "This isn't the restored system."; fi
+    old_systems >/dev/null || die "The next start tries it again."
+    bring_back || failed=1
+    take_stock "$failed" || die "Not everything could be moved (see above). The next start tries it again."
+}
+# What had to stay in an old system, as messages on the desktop: systemd runs this
+# for every admin who logs in. One that's closed comes back at the next login, until
+# it's solved. One that's clicked doesn't: then you know. (That comes first in it:
+# a bubble that's too small for all of it cuts off the end.)
+tell() {
+    local known=${XDG_STATE_HOME:-$HOME/.local/state}/felineos/rollback-known line title text
+    gdbus wait --session org.freedesktop.Notifications      # (the desktop may still be starting)
+    while IFS= read -r line; do
+        ! grep -qxF -- "$line" "$known" 2>/dev/null || continue
+        title="Not all of your data came along" text=$line
+        [[ $line != *$'\t'* ]] || title=${line%%$'\t'*} text=${line#*$'\t'}
+        [[ $(notify-send -a "Restore" -u critical -A default=OK "$title" \
+            "Click: don't tell me again."$'\n'"${text//[<>&]/ }") != default ]] \
+            || { mkdir -p -- "${known%/*}" && echo "$line" >>"$known"; } &      # (it waits until it's closed)
+    done <"$LEFT"
+    wait
+}
+# Put the units for both, and this script, into the restored system in ROOT: it can
+# be older than all of this. The first one's condition: systemd can start it a
+# second time while the PC is still starting (when a device needs a service early).
+# By then the script has removed itself, or, if something had to stay, programs
+# already use those places: the next try is at the next start, when /run is empty
+# again.
+# The second one starts with the desktop, and ends with it: the user's systemd can
+# stay on after a logout, and would then still wait for an answer from the last
+# desktop at the next login. (default.target is for older systems: their Hyprland
+# doesn't start the other one.)
+add_finish() {  # add_finish ROOT
+    local dir=$1$ETC own=$1/usr/bin/felineos-rollback spec type _ swaps=''
+    # (A swap file can be in a subvolume too: it's looked for after the move.)
+    while read -r spec _ type _ || [[ -n $spec ]]; do
+        [[ $spec != /* || $type != swap ]] || swaps+=" $(systemd-escape -p --suffix=swap -- "$spec")"
+    done <"$1/etc/fstab"
+    [[ $(realpath -- "$dir/system" "$dir/user") == "$dir/system"$'\n'"$dir/user" ]] \
+        && mkdir -p "$dir/system/sysinit.target.wants" "$dir"/user/{default,graphical-session}.target.wants \
+        && cat -- "$0" >"$dir/system/$FINISH.sh" || return 1
+    cat >"$dir/system/$FINISH.service" <<EOF || return 1
+[Unit]
+Description=Move your data into the restored system (felineos-rollback)
+DefaultDependencies=no
+ConditionPathExists=!$TRIED
+After=systemd-remount-fs.service
+Wants=local-fs-pre.target
+Before=local-fs-pre.target shutdown.target$swaps
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash $ETC/system/$FINISH.sh finish
+TimeoutStartSec=2min
+EOF
+    cat >"$dir/user/$FINISH.service" <<EOF || return 1
+[Unit]
+Description=Tell you which data had to stay in an old system (felineos-rollback)
+ConditionPathExists=$LEFT
+ConditionGroup=wheel
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/bash $ETC/system/$FINISH.sh tell
+EOF
+    # (Only wanted, and with a time limit: it can't keep the PC from starting.)
+    ln -sfn "../$FINISH.service" "$dir/system/sysinit.target.wants/$FINISH.service" \
+        && ln -sfn "../$FINISH.service" "$dir/user/default.target.wants/$FINISH.service" \
+        && ln -sfn "../$FINISH.service" "$dir/user/graphical-session.target.wants/$FINISH.service" || return 1
+    # Up to 0.13.1 this script deleted old systems with everything in them, and it
+    # doesn't know ours by their name. A restored system that has such a version would
+    # lose your data at its next restore or cleanup: it gets this one instead.
+    [[ ! -f $own ]] || grep -q "@kept-" "$own" || install -m 755 -- "$0" "$own"
+}
+
+# --- deleting ---
+# Where in its file system each btrfs mount of each program begins, one per line.
+# Of each program: a container has mounts that aren't in our own list. (Users can
+# mount other kinds, with any name in them.)
+mount_roots() {
+    awk '/ - btrfs / { print $4 }' /proc/self/mountinfo || return 1
+    # (A program that has just ended can't be asked any more.)
+    cat /proc/[0-9]*/mountinfo 2>/dev/null | awk '/ - btrfs / { print $4 }' | sort -u || true
+}
+
+# Is subvolume NAME neither the running system nor mounted anywhere? (btrfs would
+# delete it anyway.) If not, the caller's variable `why` gets the reason.
+unused() {  # unused NAME
+    local running id mounts
+    why="couldn't find out whether it's in use"
+    running=$(running_id) && id=$(subvol_id "$TOP/$1") && mounts=$(mount_roots) && [[ -n $mounts ]] || return 1
+    why="it's in use"
+    [[ $id != "$running" && $'\n'$mounts$'\n' != *$'\n'"/$1"[$'\n/']* ]]
+}
+# Delete a system, but never one that's in use, nor one that has your data in it. If
+# that can't be found out, it stays too, and so does one that can be the only copy: a
+# snapshot must have all of it, now. With CAREFUL (a restore does this by itself) that
+# one is taken again first. With ANYWAY (you asked for this one, or it's only a copy)
+# nothing is looked up before: btrfs itself refuses as long as there's a subvolume in
+# it. If it stays, the caller's variable `why` gets the reason; and this returns 2 if
+# ANYWAY could do it.
+delete_subvol() {  # delete_subvol NAME [careful|anyway]
+    local data=() more=0
+    unused "$1" || return 1
+    if [[ ${2:-} != anyway ]]; then
+        data_in "$1" || more=1
+        why="your data is in it: $(some "${data[@]}")"
+        (( ! ${#data[@]} )) || return 1
+        why="couldn't find out whether your data is in it"
+        (( ! more )) || return 2
+        if [[ ${2:-} == careful ]]; then
+            renew "$1" || return 2
+        else
+            renew "$1" once || { (( $? == 2 )) || [[ $why == "$NONE" ]] || why="it has changes that no snapshot has: $why"; return 2; }
+        fi
+    fi
+    # Without btrfs's -R (what's inside it too): that way it can't lose anything that's
+    # in there. (rmdir only deletes empty ones.)
+    rmdir -- "${TOP:?}/${1:?}/var/lib/machines" "${TOP:?}/${1:?}/var/lib/portables" 2>/dev/null || true
+    btrfs subvolume delete "$TOP/$1" >/dev/null && return 0
+    why="btrfs can't delete it"
+    data_in "$1" || true
+    (( ! ${#data[@]} )) || why="your data is in it: $(some "${data[@]}")"
+    return 1
+}
+
+# Which snapshot has the old system NAME: a restore notes that in a file next to it,
+# "NUMBER UUID", and "whole" once it's been taken again. (There only root can write.
+# What snapper knows about a snapshot, everybody with admin rights can change
+# without a password. And btrfs knows which snapshots were made of a system, but not
+# whether it went on for a month after the last one.)
+note_snapshot() {  # note_snapshot NAME NUMBER [whole]
+    local note=$TOP/$FINISH.$1 uuid
+    uuid=$(uuid_of "$TOP/@snapshots/$2/snapshot") \
+        && echo "$2 $uuid ${3:-}" >"$note.new" && sync -- "$note.new" && mv -T -- "$note.new" "$note"
+}
+# Take that snapshot again, from what's in NAME now. A restore takes it before it
+# puts the restored system in place, but the old one runs on until the restart: only
+# this makes sure that everything in it is there twice. With ONCE (any text): not if
+# it's been done since that restart (and is still there: snapper's own cleanup, and
+# everybody with admin rights, can delete it), nor if it has just failed. If it fails, the
+# caller's variable `why` gets the reason; it returns 2 if only the snapshot that this
+# one replaced is still there.
+renew() {  # renew NAME [ONCE]
+    local n uuid whole dir fresh one
+    [[ -z ${2:-} || -z ${unsaved[$1]:-} ]] || { why=${unsaved[$1]}; return 1; }
+    why=$NONE
+    { read -r n uuid whole <"$TOP/$FINISH.$1"; } 2>/dev/null \
+        && [[ $n =~ ^[1-9][0-9]{0,8}$ && $uuid =~ ^[0-9a-f-]{36}$ ]] || return 1
+    dir=$TOP/@snapshots/$n fresh=$TOP/@snapshots/$n/$FINISH
+    # (Without its info.xml, snapper doesn't know it: you couldn't restore it.)
+    there() { [[ -s $dir/info.xml && $(uuid_of "$dir/snapshot") == "$uuid" ]]; }
+    [[ -z ${2:-} || $whole != whole || -e $fresh ]] || ! there || return 0
+    for one in snapshot "$FINISH"; do
+        [[ ! -e $dir/$one ]] || unused "@snapshots/$n/$one" || { why=${why/"it's"/"its snapshot is"}; return 1; }
+    done
+    # The new one is made next to it, then the two change places, and then the note
+    # gets the new UUID. So if the one that's left over here (after a power cut, or an
+    # error) is the one in the note, they have to change back first.
+    settle() {
+        [[ -e $fresh ]] || return 0
+        [[ ! -e $dir/snapshot || $(uuid_of "$fresh") != "$uuid" ]] \
+            || mv --exchange -T -- "$fresh" "$dir/snapshot" || return 1
+        btrfs subvolume delete "$fresh" >/dev/null
+    }
+    why="its snapshot can't be taken again"
+    settle || return 1
+    there || { why=$NONE; return 1; }
+    btrfs subvolume snapshot -r "$TOP/$1" "$fresh" >/dev/null \
+        && mv --exchange -T -- "$fresh" "$dir/snapshot" && note_snapshot "$1" "$n" whole \
+        || { settle || true; return 1; }
+    # (On the disk, before what it was taken of can go. `fresh` is the old one now.)
+    sync -f "$TOP" || return 1
+    why="btrfs can't delete the snapshot that this one replaced"
+    btrfs subvolume delete "$fresh" >/dev/null || return 2
+}
+# Delete the kept old systems. Fails if one of them is still there. A restore does
+# this by itself with the ones before NEWEST: that has to be careful.
+delete_old() {  # delete_old [NEWEST]
+    local names name why rc left=0 note
+    names=$(old_systems) || return 1
+    for name in $names; do
+        [[ $name != "${1:-}" ]] || continue
+        rc=0
+        delete_subvol "$name" "${1:+careful}" || rc=$?
+        if (( ! rc )); then echo "Deleted the old system $name"; continue; fi
+        left=1
+        if [[ -n ${1:-} && $why == "$NONE" ]]; then warn "older system kept: sudo felineos-rollback cleanup $name (after the restart) deletes it, but $why"
+        elif [[ -n ${1:-} ]]; then warn "older system kept ($why): sudo felineos-rollback cleanup (after the restart) deletes it or says what to do: $name"
+        elif (( rc == 2 )); then echo "Not deleted: $name ($why). To delete it anyway: sudo felineos-rollback cleanup $name" >&2
+        else echo "Not deleted: $name ($why)" >&2; fi
+    done
+    for note in "$TOP/$FINISH".@{old,kept}-*; do
+        [[ ! -e $note || -e $TOP/${note#"$TOP/$FINISH."} ]] || rm -f -- "$note"
+    done
+    return "$left"
+}
+
+# --- starting ---
+# GRUB's first part isn't in the system but on the EFI partition, or in the disk's
+# first sectors: a restore doesn't change it. The rest are modules it loads from
+# the system called @, and only those of its own version fit (others: "grub
+# rescue>"). So the copy in ROOT gets the ones that are in @ now: they've just
+# started this PC, also if it was started from a snapshot.
+keep_grub() {  # keep_grub ROOT
+    local now=$TOP/@/boot/grub own=$1/boot/grub mod dir
+    [[ -d $now && ! -L $now ]] || return 0      # (no GRUB, or its files aren't in the system)
+    [[ -d $own && $(realpath -- "$own") == "$own" ]] || return 1    # (or this would delete them somewhere else)
+    for mod in "$now"/*/normal.mod; do
+        [[ -e $mod ]] || continue
+        dir=${mod%/*} dir=${dir##*/}
+        rm -rf -- "${own:?}/$dir" && cp -a -T -- "$now/$dir" "$own/$dir" || return 1
+    done
+    # Up to 0.13.1 the installer took the first snapshot just before it wrote the
+    # boot menu: that one gets today's. (can_start checks the files it loads.)
+    [[ -e $own/grub.cfg || ! -e $now/grub.cfg ]] || cp -a -- "$now/grub.cfg" "$own/"
+}
+
+# GRUB reads the boot menu (MENU, its text) in the restored system itself. The
+# entries it may start there, one per line, as GRUB writes them: a number, title
+# or ID, with "submenu>" before it. That's every default the menu sets: also the
+# ones GRUB has remembered (grub-reboot, grub-set-default, the last choice). It
+# reads those from grubenv, and then from the sectors of the disk that this file
+# names (it can't write to a file on btrfs).
+defaults() {  # defaults ROOT MENU
+    local env at entry none=1
+    env=$(cat "$1/boot/grub/grubenv" 2>/dev/null) || true
+    at=$(sed -nE 's/^env_block=([0-9]+)\+([0-9]+)$/skip=\1 count=\2/p' <<<"$env")
+    if [[ -n $at ]]; then
+        # shellcheck disable=SC2086  # (two words)
+        env+=$'\n'$(dd if="$(findmnt -fno SOURCE "$TOP")" bs=512 $at 2>/dev/null | tr -d '\0') \
+            || echo "?"     # (no such entry: see grub_loads)
+    fi
+    while IFS= read -r entry; do
+        [[ ! $entry =~ ^\$\{([a-z_]+)\}$ ]] || entry=$(sed -n "s/^${BASH_REMATCH[1]}=//p" <<<"$env" | tail -n 1)
+        [[ -z $entry ]] || { echo "$entry"; none=''; }
+    done < <(sed -nE 's/^[[:space:]]*set default="?([^"]*)"?[[:space:]]*$/\1/p' <<<"$2")
+    [[ -z $none ]] || echo 0
+}
+# What GRUB loads for ENTRY: "KERNEL BOOT-IMAGE...". If that isn't a Linux on this
+# disk (its UUID is DISK), or the menu has no such entry, nobody knows what will be
+# started: then a line for each kernel on this disk.
+grub_loads() {  # grub_loads MENU ENTRY DISK
+    ENTRY=$2 DISK=$3 awk '
+        BEGIN { levels = split(ENVIRON["ENTRY"], want, ">"); level = 0; right[0] = 1 }
+        $1 == "menuentry" || $1 == "submenu" {
+            split($0, name, "\047")     # (2 is the title, 4 the ID)
+            key = level < levels ? want[level + 1] : 0      # (only a submenu: the first one in it)
+            hit = right[level] && (key ~ /^[0-9]/ ? key + 0 == count[level] + 0 : key == name[2] || key == name[4])
+            count[level]++; count[level + 1] = 0; right[level + 1] = hit
+            files = ""; ours = 1
+        }
+        $1 == "search" { ours = $NF == ENVIRON["DISK"] }
+        $1 ~ /^linux(16|efi)?$/ && files == "" { files = kernel = $2 }
+        $1 ~ /^initrd(16|efi)?$/ && files != "" { for (i = 2; i <= NF; i++) files = files " " $i }
+        $1 == "}" {
+            if (files != "" && ours && hit && found == "") found = files "\n"
+            if (files != "" && ours && !seen[kernel]++) all = all files "\n"
+            files = ""; level--
+        }
+        /\{[ \t]*$/ { level++ }
+        END { printf "%s", found != "" ? found : all }' <<<"$1"
+}
+# Can the PC start the system in ROOT? If not, say why. Every file that GRUB loads
+# for it must be there: a kernel without its boot image (initramfs) only gets as
+# far as a kernel panic. Another kernel may be broken: nobody starts it. (Without
+# GRUB, mkinitcpio's settings tell which files belong together, but not which
+# kernel is started: so it's each of them.)
+can_start() {  # can_start ROOT
+    local grub=/boot/grub file kernel image disk menu entry loads files
+    whole() { [[ -f $1 && ! -L $1 && -s $1 ]]; }
+    whole "$1/etc/fstab" || { echo "/etc/fstab is missing or empty in it"; return 1; }
+    if [[ ! -e $1$grub/grub.cfg && ! -e $TOP/@$grub/grub.cfg ]]; then
+        for file in "$1"/etc/mkinitcpio.d/*.preset; do
+            kernel=$(sed -nE "s/^(ALL|default)_kver=[\"']?([^\"']+).*/\2/p" "$file" 2>/dev/null | tail -n 1)
+            image=$(sed -nE "s/^(ALL|default)_image=[\"']?([^\"']+).*/\2/p" "$file" 2>/dev/null | tail -n 1)
+            [[ -n $kernel && -n $image ]] && whole "$1$kernel" && whole "$1$image" \
+                || { echo "a kernel or its boot image is missing in it"; return 1; }
+        done
+        return 0
+    fi
+    disk=$(findmnt -fno UUID "$TOP") && [[ -n $disk ]] || { echo "couldn't read the disk's UUID"; return 1; }
+    menu=$(cat "$1$grub/grub.cfg" "$1$grub/custom.cfg" 2>/dev/null) || true    # (it reads custom.cfg at its end)
+    while IFS= read -r entry; do
+        loads=$(grub_loads "$menu" "$entry" "$disk") && [[ -n $loads ]] \
+            || { echo "its boot menu ($grub/grub.cfg) is missing or has no Linux in it"; return 1; }
+        while read -r -a files; do
+            image=''
+            for file in "${files[@]}"; do
+                [[ $file == /@/* ]] || { echo "its boot menu starts a file that isn't in it ($file)"; return 1; }
+                whole "$1/${file#/@/}" || { echo "/${file#/@/} is missing or empty in it"; return 1; }
+                # (Processor updates are loaded the same way, but aren't the boot image.)
+                [[ $file == "${files[0]}" || ${file##*/} =~ (ucode|microcode|-uc)\. ]] || image=$file
+            done
+            [[ -n $image ]] || { echo "its boot menu starts the kernel without a boot image (initramfs)"; return 1; }
+        done <<<"$loads"
+    done <<<"$(defaults "$1" "$menu")"
+}
+
+# GRUB's snapshot menu is made by grub-btrfs, from btrfs's list of all snapshots in
+# the file system: also the kept old systems, and those that users make for
+# themselves. The names of the files in them get into the menu as they are, and with
+# a quote in one the rest is a command for GRUB. And one path that's too long makes
+# that list fail, then there's no menu at all (see nested). So grub-btrfs gets a list
+# made of snapper's folders: only root can make something in there. It runs its
+# settings as a script, that's where this part goes. (systemd reads them too, for
+# grub-btrfsd, and complains about each line with a "=" that isn't a setting.)
+# The package is also for other Arch systems, and those can have their snapshots
+# somewhere else: then btrfs's list is the right one. Here they're in @snapshots, which
+# is mounted at /.snapshots. (If it isn't, that's only an empty folder: still ours.)
+menu_part() {
+    cat <<'EOF'
+# >>> felineOS >>> (written by felineos-rollback, which replaces this part if it's changed)
+# Only snapper's snapshots of the system get into GRUB's menu.
+btrfs() {
+    case "${1-} ${2-}" in
+        "subvolume list")
+            local n
+            case "$(findmnt -fno FSROOT /.snapshots 2>/dev/null || stat -c 'folder %i' /.snapshots 2>/dev/null)" in
+                "folder 256") command btrfs "$@"; return ;;     # (a subvolume of the system itself)
+                /@snapshots | "folder "*) ;;
+                *) command btrfs "$@"; return ;;
+            esac
+            for n in $(cd /.snapshots && printf '%s\n' [1-9]* | grep -x '[0-9]*' | sort -rn); do
+                [ -d "/.snapshots/$n/snapshot" ] && [ -s "/.snapshots/$n/info.xml" ] || continue
+                printf 'ID %s gen 0 cgen 0 top level 0 otime %s path @snapshots/%s/snapshot\n' "$n" \
+                    "$(sed -n 's|.*<date>\(.*\)</date>.*|\1 UTC|p' "/.snapshots/$n/info.xml" \
+                        | date -f - '+%F %T' 2>/dev/null | grep . || echo "unknown date")" "$n"
+            done ;;
+        "subvolume show")
+            # What's needed of this comes first. After that it can fail, for the same reason.
+            { command btrfs "$@" || :; } | awk '{ print } $1 ~ /^UUID:$/ { found++ } END { exit !found }' ;;
+        *) command btrfs "$@" ;;
+    esac
+}
+# <<< felineOS <<<
+EOF
+}
+# Put it into the system in ROOT ("": this one). The package has a pacman hook that
+# does that too. Everything else in the file stays. (Is the last line of our part
+# missing, nobody knows where it ended: then nothing is taken out, however often this
+# runs.)
+snapshot_menu() {  # snapshot_menu ROOT
+    local f=$1/etc/default/grub-btrfs/config new=$1/etc/default/grub-btrfs/config.$FINISH
+    [[ -e $f || -L $f ]] || return 0        # (no grub-btrfs)
+    [[ -f $f && ! -L $f ]] || return 1
+    cp -a -T -- "$f" "$new" && { awk '
+        /^# >>> felineOS/ { printf "%s", part; part = ""; ours = 1 }
+        ours { part = part $0 "\n" }
+        !ours
+        /^# <<< felineOS/ { ours = 0; part = "" }
+        END { printf "%s", part }' "$f" && menu_part; } >"$new" \
+        && { cmp -s -- "$f" "$new" || { sync -- "$new" && mv -T -- "$new" "$f"; }; } \
+        || { rm -f -- "$new"; return 1; }
+    rm -f -- "$new"
 }
 
 # GRUB reads the snapshot menu from the restored system's /boot, which still has
 # the list from when that snapshot was taken: without the newer snapshots, like
-# "Before restoring" (the way back). Write today's list there. (Started from a
-# snapshot, / isn't btrfs and grub-btrfs does nothing: grub-btrfsd fixes the
-# list at the next snapshot.)
+# "Before restoring" (the way back). Write today's list there. (Not if you've
+# turned it off. And started from a snapshot, / isn't btrfs and grub-btrfs does
+# nothing: grub-btrfsd fixes the list at the next snapshot.)
 grub_menu_for() {  # grub_menu_for ROOT
     local script=/etc/grub.d/41_snapshots-btrfs
-    [[ -x $script && -d $1/boot/grub ]] || return 0
-    grub_ignore_old ""   # this system's settings make the list: hide @old-* there too
+    [[ -x $script && -d $1/boot/grub && -z $(booted_snapshot) ]] || return 0
+    ! grep -qs '^GRUB_BTRFS_DISABLE="\{0,1\}true' /etc/default/grub-btrfs/config || return 0
+    snapshot_menu "" || warn "GRUB's snapshot menu can list snapshots that aren't of the system: couldn't change /etc/default/grub-btrfs/config"
+    # (It never fails, whatever goes wrong: only the file tells.)
     GRUB_BTRFS_GBTRFS_DIRNAME=$1/boot/grub "$script" >/dev/null 2>&1 || true
+    [[ $1/boot/grub/grub-btrfs.cfg -nt $RESTORED ]] \
+        || warn "GRUB's snapshot menu couldn't be updated: the newest snapshots aren't in it yet"
+}
+
+# Delete the copy that a restore was making, and say why it stops. @restoring is
+# always that copy, the other name only if it has the ID `copy`. It's a moment old,
+# so nothing has to be looked up first: whatever can't be found out, it goes. (And
+# btrfs deletes no subvolume that has another one inside it.)
+give_up() {  # give_up WHY
+    local name
+    for name in "$new" "$old"; do
+        [[ -e $TOP/$name ]] || continue
+        [[ $name == "$new" || ( -n $copy && $(subvol_id "$TOP/$name" 2>/dev/null) == "$copy" ) ]] || continue
+        btrfs subvolume delete "$TOP/$name" >/dev/null \
+            || echo "Not deleted: $name (btrfs can't delete it)" >&2     # (the next restore tries again)
+    done
+    rm -f -- "$TOP/$FINISH.$old" || true
+    die "$1 Nothing was changed."
 }
 
 to() {
-    local n=$1 booted old
+    local n=$1 booted new=@restoring old copy='' saved='' why data=() path fit stays=() more=0
+    local -A along=() whys=()
     [[ $EUID -eq 0 ]] || die "needs root: pkexec felineos-rollback to $n"
-    [[ $n =~ ^[0-9]+$ && $n -gt 0 ]] || die "'$n' isn't a snapshot number."
+    [[ $n =~ ^[1-9][0-9]{0,8}$ ]] || die "'$n' isn't a snapshot number."
     [[ -d /.snapshots/$n/snapshot ]] || die "There's no snapshot $n."
     booted=$(booted_snapshot)
-    mount_top
-    # A restore that's still waiting for its restart: do that first.
-    if [[ -z $booted && $(btrfs inspect-internal rootid /) != "$(btrfs inspect-internal rootid "$TOP/@")" ]]; then
-        die "A restore is already waiting: restart the computer first."
-    fi
-    # The system as it is now, as a snapshot too (when it's the normal one).
-    if [[ -z $booted ]]; then
-        snapper --no-dbus -c root create -d "Before restoring snapshot $n" -c number -u important=yes \
-            || echo "WARNING: couldn't take a snapshot of the current system (it's still kept as @old-*)" >&2
-    fi
-    old=@old-$(date +%Y%m%d-%H%M%S)
-    mv "$TOP/@" "$TOP/$old"
-    if ! btrfs subvolume snapshot "$TOP/@snapshots/$n/snapshot" "$TOP/@" >/dev/null \
-        || [[ ! -f $TOP/@/etc/fstab ]] || ! compgen -G "$TOP/@/boot/vmlinuz-*" >/dev/null; then
-        # Not a usable system: put the current one back, nothing changed.
-        [[ -d $TOP/@ ]] && btrfs subvolume delete -R "$TOP/@" >/dev/null 2>&1
-        mv "$TOP/$old" "$TOP/@"
-        die "Snapshot $n can't be restored (no kernel or /etc/fstab in it). Nothing was changed."
-    fi
+    mount_top /.snapshots
+    if restore_waiting; then die "A restore is already waiting: restart the computer first."; fi
+    if updating; then die "An update is being installed: wait until it's done, then try again. Nothing was changed."; fi
+    # (A name that's free: else the other one's note would be lost. That takes two
+    # restores within a second, or a clock that was set back.)
+    while old=@kept-$(date +%Y%m%d-%H%M%S) && [[ -e $TOP/$old ]]; do sleep 1; done
+    # Make the restored system next to the current one: until it's known to be
+    # good, nothing changes. (One can be left from a restore that was cut off.)
+    [[ ! -e $TOP/$new ]] || delete_subvol "$new" anyway \
+        || die "Couldn't delete $new, left over from an earlier restore ($why). Nothing was changed."
+    # (Which of your data can't come along? Only for the message. So if that can't be
+    # found out, it's no reason to refuse: users could cause that.)
+    data_in @ || more=1
+    btrfs subvolume snapshot "$TOP/@snapshots/$n/snapshot" "$TOP/$new" >/dev/null && copy=$(subvol_id "$TOP/$new") \
+        || give_up "Snapshot $n can't be copied."
+    keep_grub "$TOP/$new" || give_up "Couldn't get the copy of snapshot $n ready."
+    why=$(can_start "$TOP/$new") || give_up "Snapshot $n can't be restored: ${why:-it looks broken}."
     # snap-pac takes its snapshots while pacman runs, so they hold pacman's lock:
     # left there, the restored system would say "unable to lock database".
-    rm -f "$TOP/@/var/lib/pacman/db.lck"
-    # One old system is kept (the one replaced just now); older ones go.
+    rm -f "$TOP/$new/var/lib/pacman/db.lck" && add_finish "$TOP/$new" \
+        || give_up "Couldn't get the copy of snapshot $n ready."
+    for path in "${data[@]}"; do
+        fit=0
+        fits @ "$new" "${path#/}" || fit=$?
+        case $fit in
+            0) along[$path]=1 ;;
+            1) whys[$path]=$why stays+=("$path") ;;
+        esac
+    done
+    # The system as it is now, as a snapshot too (when it's the normal one).
+    [[ -n $booted ]] || saved=$(snapper --no-dbus -c root create -p -d "Before restoring snapshot $n" -c number \
+        -u important=yes) || saved=''
+    # Swap them. There must be an @ at every moment: without it, the PC can't
+    # start. So the copy first gets the name the old system will have, and then the
+    # two change places, in a single step. Cut off in between, that's a copy too
+    # many. (Before that, everything in the copy has to be on the disk.)
+    trap '' HUP INT TERM PIPE
+    rm -f -- "$TOP/$FINISH.$old"        # (left over from one that's gone)
+    # An empty note says that no snapshot is known to have all of the old system, and the
+    # first start tells that. It's made while this can still stop: later, on a full disk,
+    # there'd be no way to say it. (Not if a snapshot runs: then nothing changes in there.)
+    [[ -n $booted ]] || : >"$TOP/$FINISH.$old" || give_up "Couldn't write into the file system."
+    sync -f "$TOP/$new" && mv -T "$TOP/$new" "$TOP/$old" || give_up "Couldn't put snapshot $n in place."
+    # (Which one is @ now, that's what counts: mv can be killed right after it did it.)
+    mv --exchange -T "$TOP/$old" "$TOP/@" || [[ $(subvol_id "$TOP/@") == "$copy" ]] \
+        || give_up "Couldn't put snapshot $n in place."
+    # Restored. From here on a problem is only a warning: it must not look as if
+    # nothing had happened.
+    set +e
+    : >"$RESTORED"
+    # (Not before: only now is that system one that stops at the restart. If it fails, the
+    # empty note stays: there is a snapshot, but it won't get what changes until then.)
+    [[ -z $saved ]] || note_snapshot "$old" "$saved" \
+        || warn "what you change until the restart won't be in snapshot $saved, only in $old"
+    sync -f "$TOP" || warn "the disk didn't confirm it (is it full, or broken?): the restore could be gone after a power cut"
+    [[ -n $saved || -n $booted ]] || warn "couldn't take a snapshot of the current system: it's only kept as $old"
+    (( ! ${#stays[@]} )) || what_stays "$old" "${stays[@]}" | sed 's/^/WARNING: /' >&2
+    (( ! more )) || warn "couldn't find out whether all of your data can come along: if not, it stays in $old, and a message tells you after the restart"
     delete_old "$old"
-    grub_ignore_old "$TOP/@"
+    # (Up to 0.13.1 there was no such part, and its hook only runs at an update.)
+    snapshot_menu "$TOP/@" || warn "GRUB's snapshot menu can list snapshots that aren't of the system: couldn't change /etc/default/grub-btrfs/config in the restored one"
     grub_menu_for "$TOP/@"
-    echo "Restored snapshot $n. Restart the computer to use it. (The system you had is kept as $old.)"
+    echo "Restored snapshot $n. Restart the computer to use it. What you install or change in the system until then isn't in it, but in the one you had: that's kept as $old."
+    return 0
 }
 
-cmd_cleanup() {
-    [[ $EUID -eq 0 ]] || die "needs root: sudo felineos-rollback cleanup"
-    mount_top
-    delete_old
+cmd_cleanup() {  # cmd_cleanup [NAME]
+    local left=0 failed=0 names why
+    [[ $EUID -eq 0 ]] || die "needs root: sudo felineos-rollback cleanup${1:+ $1}"
+    mount_top /.snapshots
+    if restore_waiting; then
+        die "A restore is waiting for its restart: restart the computer first, then run this again. Nothing was deleted."
+    fi
+    names=$(old_systems) || die "Nothing was deleted."
+    (( ! $# )) || [[ $'\n'$names$'\n' == *$'\n'"$1"$'\n'* && -n $1 ]] || die "There's no old system called '$(plain "$1")'. Nothing was deleted."
+    # (Your data can still be in one: a restore up to 0.13.1 left it there.)
+    bring_back || failed=1
+    if (( $# )); then
+        # (That's what makes it deliberate: the name of the one that you don't need any more.)
+        if delete_subvol "$1" anyway; then
+            rm -f -- "$TOP/$FINISH.$1"
+            echo "Deleted the old system $1"
+        else echo "Not deleted: $1 ($why)" >&2; left=1; fi
+    else
+        if [[ -e $TOP/@restoring ]]; then
+            if delete_subvol @restoring anyway; then echo "Deleted @restoring, left over from a restore that was cut off"
+            else echo "Not deleted: @restoring ($why)" >&2; left=1; fi
+        fi
+        delete_old || left=1
+    fi
+    take_stock "$failed" || true
+    (( ! left )) || die "Not everything could be deleted (see above). How to get at your data: felineos-rollback --help"
 }
 
 # --- menu (as the user) ---------------------------------------------------------
 menu() {
-    local entries=() nums=() n label booted pick out
+    local entries=() nums=() n label booted pick out snapshots restart=(felineos-power reboot)
     [[ ! -d /run/archiso ]] || die "Nothing to restore on the live USB."
+    # (`to` looks again. This one saves you the choice and the password.)
+    if updating; then die "An update is being installed: wait until it's done, then try again."; fi
     booted=$(booted_snapshot)
     if [[ -n $booted ]]; then
         nums+=("$booted"); entries+=("󰄬  Keep this snapshot (the one you started)  ·  #$booted")
     fi
+    snapshots=$(list) || (( ${#nums[@]} )) || exit 1   # (list said why)
     while IFS=$'\t' read -r n label; do
         [[ -n $n && $n != "$booted" ]] || continue
         nums+=("$n"); entries+=("󰕌  $label")
-    done < <(list)
+    done <<<"$snapshots"
     (( ${#nums[@]} )) || die "No snapshots to restore yet."
     pick=$(printf '%s\n' "${entries[@]}" | felineos-menu --dmenu --index --width 70 --prompt "Restore the system  ") || exit 0
     [[ $pick =~ ^[0-9]+$ ]] && (( pick < ${#nums[@]} )) || exit 0
@@ -174,24 +1102,41 @@ menu() {
             --prompt "${entries[pick]#*  }: your files stay. Restore?  ") || exit 0
     [[ $pick == 0 || $pick == 1 ]] || exit 0
     # The result replaces this bubble (-r) instead of stacking under it.
-    local nid again=() rc=0
+    local nid again=() rc=0 warnings line
     nid=$(notify-send -a "Restore" -p "Restoring…" "Type your password if asked." 2>/dev/null) || nid=""
     [[ $nid =~ ^[0-9]+$ ]] && again=(-r "$nid")
     out=$(pkexec /usr/bin/felineos-rollback to "$n" 2>&1) || rc=$?
-    if (( rc == 126 || rc == 127 )); then
+    if (( rc == 126 )); then
         # The password dialog was closed (pkexec's own "Not authorized ... This
         # incident has been reported" would only alarm): just say so.
         notify "${again[@]}" "Not restored" "Nothing was changed."
         exit 0
+    elif (( rc == 127 )) && [[ $out != *"felineos-rollback: "* ]]; then
+        # (That's pkexec too, then this script hasn't even started.)
+        notify "${again[@]}" -u critical "Not restored" "The password wasn't right, or there was no way to ask for it. Nothing was changed."
+        exit 1
     elif (( rc != 0 )); then
         out=$(tail -n 1 <<<"$out")
-        notify "${again[@]}" -u critical "Not restored" "${out#felineos-rollback: }"
+        out=${out#felineos-rollback: }
+        notify "${again[@]}" -u critical "Not restored" "${out#"Snapshot $n can't be restored: "}"
         exit 1
     fi
-    if [[ $pick == 1 ]]; then
-        systemctl reboot
+    warnings=$(sed -n 's/^WARNING: //p' <<<"$out")
+    if [[ -n $warnings ]]; then
+        # They have to be read: so no restart that takes them off the screen.
+        notify "${again[@]}" "Restored" "Read the message about it, then restart. (Installs until then won't be in it.)"
+        while IFS= read -r line; do
+            notify -u critical "Restored, but" "${line//[<>&]/ }"
+        done <<<"$warnings"
+    elif [[ $pick == 1 ]]; then
+        notify "${again[@]}" "Restored" "Restarting…"
+        # (It says why if it's refused; this says that the restore did work. In a
+        # restored 0.13.1 or older it can only show its menu.)
+        grep -qsF 'suspend|reboot|poweroff' "$(command -v felineos-power)" || restart=(systemctl reboot)
+        "${restart[@]}" \
+            || notify "${again[@]}" "Restored" "But the PC couldn't restart by itself: restart it yourself to use the restored system."
     else
-        notify "${again[@]}" "Restored" "Restart the computer to use the restored system."
+        notify "${again[@]}" "Restored" "Restart the computer to use it."$'\n'"Installs until then won't be in it."
     fi
 }
 
@@ -199,7 +1144,12 @@ case ${1:-menu} in
     menu)    menu ;;
     list)    list ;;
     to)      [[ -n ${2:-} ]] || die "usage: felineos-rollback to NUMBER"; to "$2" ;;
-    cleanup) cmd_cleanup ;;
+    cleanup) cmd_cleanup "${@:2}" ;;
+    finish)  finish ;;
+    tell)    tell ;;
+    snapshot-menu)      # (for the package's pacman hook, and the installer)
+        [[ $EUID -eq 0 ]] || die "needs root: sudo felineos-rollback snapshot-menu"
+        snapshot_menu "" || die "Couldn't change /etc/default/grub-btrfs/config: GRUB's snapshot menu can list snapshots that aren't of the system." ;;
     -h|--help|help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" ;;
     *)       die "unknown command '$1' (see: felineos-rollback --help)" ;;
 esac

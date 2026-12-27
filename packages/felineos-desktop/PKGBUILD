@@ -2,7 +2,7 @@
 # felineOS Hyprland desktop: pulls in the desktop apps and installs the default
 # "Forest" theme as system-wide defaults in /etc/xdg (users override in ~/.config).
 pkgname=felineos-desktop
-pkgver=0.13.1
+pkgver=0.14.0
 pkgrel=1
 pkgdesc="felineOS Hyprland desktop: default configs, Forest theme and wallpapers"
 arch=('any')
@@ -41,11 +41,14 @@ backup=(
     etc/skel/.config/hypr/hyprland.lua
     etc/ufw/applications.d/felineos-steam
     etc/xdg/kitty/kitty.conf
+    etc/xdg/mimeapps.list
 )
 
 package() {
     # Files live next to this PKGBUILD in files/, laid out like the target system.
     cd "$startdir/files"
+    # Without this, a folder that find can't read would just be missing from the package.
+    set -o pipefail
     find . -type f -print0 | while IFS= read -r -d '' f; do
         case $f in
             ./usr/bin/*) install -Dm755 "$f" "$pkgdir/${f#./}" ;;

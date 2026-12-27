@@ -26,10 +26,15 @@
 #   5. Configures: locale, timezone, user, sudo, GRUB (+ bootable snapshots),
 #      snapper + snap-pac, zram swap, greetd + tuigreet, NetworkManager,
 #      ufw firewall (incoming blocked except Steam LAN features)
+#   6. UEFI: felineOS comes first in the PC's own list of systems to start. Last, so
+#      an install that fails leaves the PC starting what it started before
 #
 # Needs root and internet. Log: /tmp/felineos-install.log (copied to the new system).
 # -E: the ERR trap (error message) also fires inside functions.
 set -eEuo pipefail
+# Most files of the new system are written from here: they need the normal
+# permissions, whatever the caller's umask is.
+umask 022
 
 TITLE="felineOS installer"
 LOG=/tmp/felineos-install.log
@@ -37,6 +42,7 @@ MNT=/mnt
 MIN_DISK_GIB=32
 MIN_ESP_FREE_MIB=10   # GRUB needs ~1 MiB on a shared EFI partition; kernels live on btrfs
 ESP_GUID=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+EFI_FILE='\EFI\felineOS\grubx64.efi'   # where grub-install puts GRUB on the EFI partition
 XKB=/usr/share/xkeyboard-config-2
 PACCONF=/tmp/felineos-pacman.conf
 TARGET_PACKAGES=(
@@ -50,6 +56,7 @@ TARGET_PACKAGES=(
     vulkan-radeon lib32-vulkan-radeon vulkan-intel lib32-vulkan-intel
 )
 UI=text   # text: whiptail menus; gui: machine-readable lines for felineos-install-gui
+NOTES=()  # what didn't work although felineOS is installed: told at the end
 
 # Answers (filled by the text questions or by `run`).
 MODE="" DISK="" ESP="" disk_bytes=0 PART_BYTES=0
@@ -59,6 +66,9 @@ EXTRA_PKGS=() NO_GAMING=no DISK_ID=""
 # --- helpers -------------------------------------------------------------------
 die() {
     echo "ERROR: $*" >>"$LOG"
+    # An unplugged or swapped drive makes almost any step fail, each one with a message of
+    # its own: then say what has really happened. (GONE: this is that message.)
+    if [[ $IN_INSTALL == 1 && $INSTALLED == 0 && -z $GONE ]]; then same_disk_or_die "$HALFWAY"; fi
     if [[ $UI == gui ]]; then
         # One line: the GUI turns "\n" back into line breaks.
         local msg=${*//$'\n'/\\n}
@@ -70,6 +80,7 @@ die() {
     exit 1
 }
 log() { echo "==> $*" >>"$LOG"; echo "==> $*" || true; }
+note() { NOTES+=("$1"); log "NOTE: $1"; }   # (also in the log: a command can be copied from there)
 progress() {  # progress PERCENT TEXT
     local pct=$1; shift
     log "$*"
@@ -81,13 +92,20 @@ part() {  # part /dev/nvme0n1 2 -> /dev/nvme0n1p2, part /dev/sda 2 -> /dev/sda2
     if [[ $1 =~ [0-9]$ ]]; then echo "${1}p$2"; else echo "$1$2"; fi
 }
 cleanup() {
+    local out
     swapoff -a 2>/dev/null || true
-    umount -R "$MNT" 2>/dev/null || true
+    out=$(umount -R "$MNT" 2>&1) || true
+    # Something still uses it. A restart unmounts it; write everything to the disk now,
+    # in case the PC is just switched off.
+    if mountpoint -q "$MNT"; then
+        echo "WARNING: couldn't unmount the new system: $out" >>"$LOG"
+        sync
+    fi
 }
 # Partition numbers in DISK's partition table (what's on the disk, even
-# when Linux hasn't loaded a change yet).
+# when Linux hasn't loaded a change yet). Fails if it can't be read.
 part_numbers() {
-    sgdisk -p "$1" 2>/dev/null | awk '/^Number/ {f = 1; next} f && $1 ~ /^[0-9]+$/ {print $1}' | sort
+    sgdisk -p "$1" 2>>"$LOG" | awk '/^Number/ {f = 1; next} f && $1 ~ /^[0-9]+$/ {print $1} END {exit !f}' | sort
 }
 # Install next to another OS failed after our partition was made: remove it
 # again, so the free space is back (and "Try again" finds it). Only ours: the
@@ -124,7 +142,7 @@ undo_partition() {
     fi
     NEW_NUM=""
 }
-IN_INSTALL=0 OUT_PID=""
+IN_INSTALL=0 OUT_PID="" GONE=""
 on_exit() {
     if [[ $IN_INSTALL == 1 ]]; then cleanup; undo_partition; fi
     # The error message said what failed; this says what's left on the disk.
@@ -137,12 +155,9 @@ on_exit() {
     if [[ -n $OUT_PID ]]; then exec >&- 2>&-; wait "$OUT_PID" 2>/dev/null || true; fi
 }
 # A failing command (ERR trap). An unplugged or swapped drive makes almost any
-# step fail: say that instead of just the line number. Not after the install
-# is done (the user may have removed the disk by then).
+# step fail: say that instead of just the line number. (During the install, die does.)
 step_failed() {
-    if [[ $INSTALLED == 0 && -n $DISK_ID ]] && ! same_disk; then
-        if [[ $IN_INSTALL == 1 ]]; then same_disk_or_die "$HALFWAY"; else same_disk_or_die; fi
-    fi
+    if [[ $IN_INSTALL == 0 && $INSTALLED == 0 && -n $DISK_ID ]]; then same_disk_or_die; fi
     die "A step failed (line $1)."
 }
 need_root() { [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"; }
@@ -184,42 +199,74 @@ has_internet() { curl -sfI --max-time 10 https://archlinux.org >/dev/null; }
 # stick (copytoram), so its mount point can't be trusted: the stick is found by
 # the ISO's own UUID (archisosearchuuid= on the kernel command line). The
 # mounts cover the other ways of booting (Ventoy, GRUB loopback: img_dev).
+# If lsblk fails, stop: otherwise the stick itself would be offered. If it isn't
+# found (copytoram: it may have been pulled out, or udev hasn't read it yet),
+# any USB drive could be it, so none of those can be picked (maybe_live).
+NO_DISK_LIST="Couldn't read the list of disks, so the installer can't tell which one is the live USB. Nothing was changed. Restart the live USB and try again."
+LIVE_NOT_FOUND="The installer couldn't find the live USB it was started from, so a USB drive or memory card can't be chosen: it could be the live USB itself. To install on one, plug the live USB in again, or restart from it, and start the installer again."
+LIVE_FOUND=0
 add_live_disk() {  # a device on the stick (/dev/sdb, /dev/sdb1, Ventoy's dm) -> " /dev/sdb "
-    local name type
+    local name type rows
     [[ -b $1 ]] || return 0
+    rows=$(lsblk -lnspo NAME,TYPE "$1" 2>/dev/null) || die "$NO_DISK_LIST"   # -s: the device and what it's on
     while read -r name type; do
-        if [[ $type == disk ]]; then live_disks+="$name "; fi
-    done < <(lsblk -lnspo NAME,TYPE "$1" 2>/dev/null)   # -s: the device and what it's on
+        if [[ $type == disk ]]; then live_disks+="$name "; LIVE_FOUND=1; fi
+        if [[ $type == rom ]]; then LIVE_FOUND=1; fi   # a DVD: never offered anyway
+    done <<<"$rows"
 }
 find_live_disks() {
-    live_disks=" "
-    local iso_uuid name uuid mnt src
-    iso_uuid=$(tr ' ' '\n' </proc/cmdline | sed -n 's/^archisosearchuuid=//p' | head -1 || true)
-    if [[ -n $iso_uuid ]]; then
+    live_disks=" " LIVE_FOUND=0
+    local uuids name uuid mnt src rows try
+    # (img_dev: the drive the ISO file is on, when GRUB started it: loopback.cfg)
+    uuids=" $(tr ' ' '\n' </proc/cmdline | sed -nE 's/^(archisosearchuuid=|img_dev=UUID=)//p' | tr '\n' ' ' || true)"
+    for try in 1 2; do
+        rows=$(lsblk -nrpo NAME,UUID) || die "$NO_DISK_LIST"
         while read -r name uuid; do
-            if [[ $uuid == "$iso_uuid" ]]; then add_live_disk "$name"; fi
-        done < <(lsblk -nrpo NAME,UUID)
-    fi
-    for mnt in /run/archiso/bootmnt /run/archiso/img_dev; do
-        if src=$(findmnt -no SOURCE "$mnt" 2>/dev/null); then add_live_disk "$src"; fi
+            if [[ -n $uuid && $uuids == *" $uuid "* ]]; then add_live_disk "$name"; fi
+        done <<<"$rows"
+        for mnt in /run/archiso/bootmnt /run/archiso/img_dev; do
+            if src=$(findmnt -no SOURCE "$mnt" 2>/dev/null); then add_live_disk "$src"; fi
+        done
+        if [[ $LIVE_FOUND == 1 ]]; then break; fi
+        # lsblk gets the UUIDs from udev, which may still be reading the disks.
+        if [[ $try == 1 ]]; then udevadm settle --timeout=30 || true; fi
     done
     if [[ -n ${live_disks// /} ]]; then
-        echo "Live ISO (UUID ${iso_uuid:-?}) is on:${live_disks}- not offered" >>"$LOG"
+        echo "Live ISO (UUID${uuids}) is on:${live_disks}- not offered" >>"$LOG"
+    elif [[ $LIVE_FOUND == 1 ]]; then
+        echo "Live ISO (UUID${uuids}) is not on a disk (a DVD)" >>"$LOG"
     else
-        echo "Live ISO (UUID ${iso_uuid:-?}) is not on a disk (a DVD)" >>"$LOG"
+        echo "WARNING: live ISO (UUID${uuids}) not found: USB drives and memory cards can't be chosen" >>"$LOG"
     fi
 }
+# Could DISK be the live USB? Only when that wasn't found. (Unreadable: yes.)
+maybe_live() {  # maybe_live DISK
+    local tran rm
+    [[ $LIVE_FOUND == 0 ]] || return 1
+    tran=$(lsblk -dnro TRAN "$1" 2>/dev/null) && rm=$(lsblk -dnro RM "$1" 2>/dev/null) || return 0
+    [[ $tran == usb || $rm != 0 || $(cat "/sys/class/block/${1#/dev/}/device/type" 2>/dev/null) == SD ]]
+}
 
-# Disks we may install to: "NAME SIZE_BYTES MODEL..." lines.
+# Disks we may install to: "NAME SIZE_BYTES MODEL..." lines. Fails if they can't be read.
 list_disks() {
-    local name size type model
+    local name size type model rows
+    rows=$(lsblk -dpnbo NAME,SIZE,TYPE,MODEL) || return 1
     while read -r name size type model; do
         [[ $type == disk ]] || continue
         [[ $live_disks == *" $name "* ]] && continue
         [[ $name =~ ^/dev/(zram|loop|sr) || $name =~ ^/dev/mmcblk[0-9]+(boot|rpmb) ]] && continue
         (( size > 0 )) || continue   # a card reader without a card
         echo "$name $size ${model:-}"
-    done < <(lsblk -dpnbo NAME,SIZE,TYPE,MODEL)
+    done <<<"$rows"
+}
+# The disks missing from that list because of the live USB, with the reason: it can
+# be an internal one (the ISO file was started from it, or once written to it).
+left_out() {
+    local name size model list=""
+    while read -r name size model; do
+        if [[ $live_disks == *" $name "* ]]; then list+="${list:+, }$name ($(numfmt --to=iec "$size")${model:+, $model})"; fi
+    done < <(lsblk -dpnbo NAME,SIZE,MODEL)
+    if [[ -n $list ]]; then echo "Not listed, because the live system you started (or a copy of it) is on it: $list"; fi
 }
 
 # Which plugged-in disk is behind a name like /dev/sdb right now, from the
@@ -248,8 +295,9 @@ same_disk() {
 # can be swapped while the installer is still checking packages.
 HALFWAY="The install stopped halfway, so felineOS isn't installed."
 same_disk_or_die() {
-    same_disk \
-        || die "$DISK isn't the disk you picked any more (was a drive unplugged or swapped?). ${1:-Nothing was changed.} Start the installer again to see the disks as they are now."
+    if same_disk; then return 0; fi
+    GONE=1
+    die "$DISK isn't the disk you picked any more (was a drive unplugged or swapped?). ${1:-Nothing was changed.} Start the installer again to see the disks as they are now."
 }
 
 # Erasing DISK: sets ERASE_PROBLEM ("" = fine).
@@ -258,13 +306,15 @@ check_erase() {
     bytes=$(lsblk -dnbo SIZE "$1")
     ERASE_PROBLEM=""
     (( bytes >= MIN_DISK_GIB * 1024**3 )) || ERASE_PROBLEM="$1 is too small: felineOS needs at least $MIN_DISK_GIB GiB."
+    if maybe_live "$1"; then ERASE_PROBLEM=$LIVE_NOT_FOUND; fi
 }
 
 # Installing next to another OS on DISK: sets ESP, FREE_BYTES, BITLOCKER (0/1)
 # and ALONG_PROBLEM ("" = fine).
 check_alongside() {
-    local disk=$1 esp_tmp esp_free ss first last
+    local disk=$1 esp_tmp esp_free ss first last fstypes
     ESP="" FREE_BYTES=0 BITLOCKER=0 ALONG_PROBLEM=""
+    if maybe_live "$disk"; then ALONG_PROBLEM=$LIVE_NOT_FOUND; return; fi
     if [[ $BOOTMODE != uefi ]]; then
         ALONG_PROBLEM="This PC started the live USB in old BIOS mode: installing next to another OS needs UEFI mode."
         return
@@ -272,7 +322,7 @@ check_alongside() {
     local pttype
     pttype=$(lsblk -dno PTTYPE "$disk")
     if [[ -z $pttype ]]; then
-        ALONG_PROBLEM="$disk is empty (no partitions), so there's no other system on it to install next to. Choose 'Erase the whole disk' to use it for felineOS."
+        ALONG_PROBLEM="$disk has no partitions, so there's no other system on it to install next to. Choose 'Erase the whole disk' to use it for felineOS."
         return
     fi
     if [[ $pttype != gpt ]]; then
@@ -315,7 +365,9 @@ check_alongside() {
         ALONG_PROBLEM="Not enough free space on $disk: the largest free space is $(numfmt --to=iec "$FREE_BYTES"), felineOS needs at least $MIN_DISK_GIB GiB (more for games).\n\nMake room in Windows first:\n  1. Right-click Start > Disk Management\n  2. Right-click (C:) > Shrink Volume\n  3. Shrink by at least $(( MIN_DISK_GIB * 1024 )) MB (e.g. 102400 MB = 100 GB)\n  4. Leave the new space 'Unallocated', then boot this USB again."
     fi
     # BitLocker: Windows may ask for the recovery key once the boot menu changes.
-    if grep -qx BitLocker <<<"$(lsblk -lnpo FSTYPE "$disk")"; then BITLOCKER=1; fi
+    # (Read first: if that fails, it stops here. Else nobody would hear about the key.)
+    fstypes=$(lsblk -lnpo FSTYPE "$disk")
+    if grep -qx BitLocker <<<"$fstypes"; then BITLOCKER=1; fi
     return 0
 }
 
@@ -497,24 +549,31 @@ text_questions() {
             erase     "Erase a whole disk and use it only for felineOS") || exit 0
     fi
 
-    local disks=() name size model
+    local disks=() name size model maybe="" left rows
     local -A ids=()
     find_live_disks
+    rows=$(list_disks) || die "$NO_DISK_LIST"
     while read -r name size model; do
-        disks+=("$name" "$(numfmt --to=iec "$size")  $model")
+        [[ -n $name ]] || continue
+        size=$(numfmt --to=iec "$size")
+        if maybe_live "$name"; then maybe+="\n$name  $size  $model"; continue; fi
+        disks+=("$name" "$size  $model")
         ids[$name]=$(disk_id "$name")
-    done < <(list_disks)
-    (( ${#disks[@]} )) || die "No disk found to install to."
+    done <<<"$rows"
+    if [[ -n $maybe ]]; then ask --msgbox "$LIVE_NOT_FOUND\n\nLeft out:$maybe" 20 70 || true; fi
+    left=$(left_out)
+    (( ${#disks[@]} )) || die "No disk found to install to.${left:+ $left}"
+    left=${left:+"\n\n$left"}
 
     if [[ $MODE == erase ]]; then
-        DISK=$(ask --menu "Choose the disk to install felineOS on.\nEVERYTHING on it will be erased." 18 70 8 "${disks[@]}") || exit 0
+        DISK=$(ask --menu "Choose the disk to install felineOS on.\nEVERYTHING on it will be erased.$left" 22 74 8 "${disks[@]}") || exit 0
         DISK_ID=${ids[$DISK]}
         same_disk_or_die
         check_erase "$DISK"
         [[ -z $ERASE_PROBLEM ]] || die "$ERASE_PROBLEM"
         disk_bytes=$(lsblk -dnbo SIZE "$DISK")
     else
-        DISK=$(ask --menu "Choose the disk that has Windows (or your other OS) on it.\nNothing on it will be erased: felineOS goes into its free space." 18 74 8 "${disks[@]}") || exit 0
+        DISK=$(ask --menu "Choose the disk that has Windows (or your other OS) on it.\nNothing on it will be erased: felineOS goes into its free space.$left" 22 74 8 "${disks[@]}") || exit 0
         DISK_ID=${ids[$DISK]}
         same_disk_or_die
         check_alongside "$DISK"
@@ -568,7 +627,7 @@ Continue?" 24 76 || exit 0
     if [[ -z $TZ_CHOICE ]]; then
         while read -r r; do regions+=("$r" ""); done < <(timedatectl list-timezones | cut -d/ -f1 | sort -u)
         region=$(ask --menu "Timezone: region" 20 50 12 "${regions[@]}") || exit 0
-        while read -r c; do cities+=("$c" ""); done < <(timedatectl list-timezones | grep "^$region/" | cut -d/ -f2-)
+        while read -r c; do cities+=("$c" ""); done < <(timedatectl list-timezones | grep "^$region/" | cut -d/ -f2- || true)   # (UTC, Poland: none)
         if (( ${#cities[@]} )); then
             TZ_CHOICE="$region/$(ask --menu "Timezone: city" 20 50 12 "${cities[@]}")" || exit 0
         else
@@ -709,13 +768,19 @@ install_system() {
     # The questions (text mode) or the package check (GUI) can take minutes: a
     # drive swapped meanwhile must not even get its swap and mounts switched off.
     # Checked before IN_INSTALL=1, so on_exit doesn't run cleanup for it either.
+    # As long as we have the disk open, no other one can get its name, even if it's
+    # unplugged: so a drive that's swapped after this check, or any of the next ones, is
+    # never written to. (Open first, then check, else there'd be a gap again. Once the new
+    # system is mounted, the mounts do the same.)
+    local hold
+    exec {hold}<"$DISK" || die "Couldn't open $DISK. Nothing was changed. Start the installer again to see the disks as they are now."
     same_disk_or_die
     IN_INSTALL=1
     cleanup
     progress 2 "Preparing $DISK"
     # Stop anything still using the disk (old swap, mounts, auto-mounted Windows
     # drives), deepest first: a volume before the partition it's on.
-    local p dev busy parts_before
+    local p dev busy parts_before erased=""
     for p in $(lsblk -lnpo NAME "$DISK" | tac); do
         swapoff "$p" 2>/dev/null || true
         umount -A "$p" 2>/dev/null || true
@@ -735,6 +800,9 @@ install_system() {
         same_disk_or_die
         busy=$(lsblk -rnpo NAME,TYPE,MOUNTPOINT "$DISK" | awk '($2 != "disk" && $2 != "part") || $3 != ""')
         [[ -z $busy ]] || die "$DISK is still in use, so it can't be erased safely. Nothing was changed.\n\n$(lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS "$DISK")\n\nClose what's using it (or reboot the live USB) and try again."
+        # (For uefi_entry. Not -l with -r: util-linux 2.42 refuses the two together.)
+        erased=$(lsblk -nro PARTUUID "$DISK" 2>>"$LOG") \
+            || log "WARNING: couldn't read the IDs of the partitions on $DISK: old felineOS entries can stay in the PC's list of systems to start"
         progress 4 "Erasing $DISK"
         # Old signatures inside the partitions too (file systems, LVM, RAID), so
         # nothing old is found again in the new partitions.
@@ -763,11 +831,18 @@ install_system() {
         parts_before=$(part_numbers "$DISK")
         # Partition number 0 = first unused; start 0 = the start of the largest
         # free block; end 0 = all of that block, +N = the chosen size.
-        local end=0
+        local end=0 added=yes parts_after
         (( PART_BYTES > 0 )) && end="+$(( PART_BYTES / 1024**2 ))M"
-        sgdisk -n0:0:"$end" -t0:8300 -c0:"felineOS" "$DISK" >>"$LOG" 2>&1
-        NEW_NUM=$(comm -13 <(echo "$parts_before") <(part_numbers "$DISK"))
-        [[ $NEW_NUM =~ ^[0-9]+$ ]] || { NEW_NUM=""; die "Couldn't add a partition to $DISK. Nothing was changed."; }
+        sgdisk -n0:0:"$end" -t0:8300 -c0:"felineOS" "$DISK" >>"$LOG" 2>&1 || added=no
+        # Did it work? What counts is what's in the table now. As long as that isn't known,
+        # the new partition can be there (PART_LEFT: on_exit says so).
+        PART_LEFT=1
+        parts_after=$(part_numbers "$DISK") || die "Couldn't read the partitions of $DISK any more. $HALFWAY"
+        NEW_NUM=$(comm -13 <(echo "$parts_before") <(echo "$parts_after"))
+        if [[ -z $NEW_NUM ]]; then PART_LEFT=0; die "Couldn't add a partition to $DISK. Nothing was changed."; fi
+        [[ $NEW_NUM =~ ^[0-9]+$ ]] || { NEW_NUM=""; die "Couldn't find out which partition of $DISK is the new one. $HALFWAY"; }
+        PART_LEFT=0     # (now undo_partition knows which one it is)
+        [[ $added == yes ]] || die "Adding a partition to $DISK failed (see $LOG). Try again."
         partprobe "$DISK" >>"$LOG" 2>&1 || true
         udevadm settle
         ROOT=$(part "$DISK" "$NEW_NUM")
@@ -781,7 +856,7 @@ install_system() {
         have_start=$(cat "/sys/class/block/${ROOT##*/}/start" 2>/dev/null || true)
         [[ -b $ROOT && $want_start =~ ^[0-9]+$ && $have_start =~ ^[0-9]+$ ]] \
             && (( want_start * $(blockdev --getss "$DISK") == have_start * 512 )) \
-            || die "Linux couldn't load the new partition on $DISK (something still uses the disk), so it was removed again. Nothing was changed: reboot the live USB and try again."
+            || die "Linux couldn't load the new partition on $DISK (something still uses the disk). Reboot the live USB and try again."
         NEW_OK=1
         sgdisk -p "$DISK" >>"$LOG" 2>&1
         progress 6 "Formatting $ROOT (btrfs); keeping the existing EFI partition $ESP"
@@ -851,20 +926,47 @@ EOF
     echo "KEYMAP=$KEYMAP" > "$MNT/etc/vconsole.conf"
 
     progress 12 "Downloading packages (this takes a while)"
-    # A slow or broken mirror can stop the download: try again (up to 3 times).
+    # A slow or broken mirror can stop the download (that comes before the first package
+    # is installed): try again (up to 3 times).
     # Downloaded packages stay in the new system's cache, so a retry goes on
     # where it stopped. (-K sets up a keyring only when the new system has none.)
-    local try
+    local try from lock=$MNT/var/lib/pacman/db.lck why
     for try in 1 2 3; do
+        from=$(stat -c %s "$LOG")
         if pacstrap -K -C "$PACCONF" "$MNT" "${TARGET_PACKAGES[@]}" 2>&1 | pacstrap_progress; then
             break
         fi
         # An unplugged or swapped drive fails pacstrap too: say that, not "internet".
         same_disk_or_die "$HALFWAY"
-        (( try < 3 )) || die "Downloading and installing the packages failed 3 times. Check the internet connection and try again."
+        # As soon as one package is installed, another try can't make the system whole any
+        # more: pacman runs its hooks (system users, caches ...) only for what it installs in
+        # that run. It would end with success, and the user would get a broken system.
+        if compgen -G "$MNT/var/lib/pacman/local/*/" >/dev/null; then
+            die "Installing the packages stopped in the middle (see $LOG). $HALFWAY Try again: it then starts from the beginning."
+        fi
+        # A pacman that was killed while it was downloading leaves its lock behind, and then
+        # every other try would fail at once. (One that still runs has that file open.)
+        why="Check the internet connection"
+        if [[ -e $lock ]]; then
+            if [[ -z $(find /proc/[0-9]*/fd -lname "$lock" -print -quit 2>/dev/null || true) ]]; then
+                log "Removing the lock that the stopped pacman left behind"
+                rm -f -- "$lock"
+            else
+                why="A pacman is still running in the new system: restart the live USB"
+            fi
+        fi
+        (( try < 3 )) || die "Downloading and installing the packages failed 3 times. $why and try again."
         progress 12 "A download failed, trying again ($((try + 1)) of 3)"
         sleep 5
     done
+    local missing errors=""
+    if ! images_complete "$from"; then
+        progress 85 "Making the boot images again"
+        errors=$(make_images)
+    fi
+    missing=$(missing_boot_files)
+    [[ -z $missing ]] || die "The packages are installed, but felineOS couldn't start. Missing or empty:\n\n$missing\n\nTry again. If it happens again, Arch Linux may have a faulty update right now: try again tomorrow."
+    [[ -z $errors ]] || die "The packages are installed, but felineOS might not start: a boot image isn't complete.\n\n$errors\n\nTry again. If it happens again, Arch Linux may have a faulty update right now: try again tomorrow."
     # The installed system gets the same repos.
     cp "$PACCONF" "$MNT/etc/pacman.conf"
 
@@ -878,12 +980,21 @@ EOF
         if ! libs_out=$(python3 -I "$MNT/usr/bin/felineos-check-libs" "$MNT" 2>&1); then
             echo "$libs_out" >>"$LOG"
             BROKEN_LIBS=$(grep '^  /' <<<"$libs_out" | sed 's/^  //' | head -n 5 || true)
+            [[ -n $BROKEN_LIBS ]] \
+                || note "The installer couldn't check whether every program can start. If one doesn't: update felineOS in a few hours (the update button in the top bar)."
         fi
     fi
 
     # --- 5. configuration ---
     progress 88 "Configuring the system"
     genfstab -U "$MNT" >> "$MNT/etc/fstab"
+    # (It ends with success also if it couldn't look at the mounts. Without all of these the
+    # new system would start with an empty /home, or not at all.)
+    local dir
+    for dir in / /home /var/log /var/cache/pacman/pkg /.snapshots /efi; do
+        awk -v dir="$dir" '$1 !~ /^#/ && $2 == dir { f = 1 } END { exit !f }' "$MNT/etc/fstab" \
+            || die "The new system's list of file systems (/etc/fstab) isn't complete: $dir is missing in it. Try again."
+    done
 
     ln -sf "/usr/share/zoneinfo/$TZ_CHOICE" "$MNT/etc/localtime"
     sed -i 's/^#\(en_US.UTF-8 UTF-8\)/\1/' "$MNT/etc/locale.gen"
@@ -925,9 +1036,12 @@ EOF
         echo 'GRUB_DISABLE_OS_PROBER=false' >> "$MNT/etc/default/grub"
     fi
     sed -i 's/^#\?GRUB_BTRFS_SUBMENUNAME=.*/GRUB_BTRFS_SUBMENUNAME="felineOS snapshots"/' "$MNT/etc/default/grub-btrfs/config"
-    # Old systems kept by felineos-rollback (@old-*) aren't snapper snapshots:
-    # grub-btrfs would list them as type "N/A".
-    echo 'GRUB_BTRFS_IGNORE_SNAPSHOT_TYPE=("N/A")  # felineos-rollback: hide @old-*' >> "$MNT/etc/default/grub-btrfs/config"
+    # Only snapper's snapshots get into that menu. (felineos-desktop's pacman hook has
+    # done this already, and does it again at updates. But nobody sees it fail in pacstrap.
+    # Without it, this line still keeps out what has no file of snapper's next to it.)
+    echo 'GRUB_BTRFS_IGNORE_SNAPSHOT_TYPE=("N/A")  # felineos-rollback: hide @kept-* and @old-*' >> "$MNT/etc/default/grub-btrfs/config"
+    arch-chroot "$MNT" felineos-rollback snapshot-menu >>"$LOG" 2>&1 \
+        || log "WARNING: GRUB's snapshot menu isn't limited to the system's snapshots yet (see log), continuing"
 
     # snapper: config for / without `snapper create-config` (it would make its own
     # .snapshots subvolume inside @; ours is @snapshots, mounted already).
@@ -966,6 +1080,7 @@ EOF
         same_disk_or_die "The install stopped before the boot loader was written."
         arch-chroot "$MNT" grub-install --target=i386-pc "$DISK" >>"$LOG" 2>&1 || die "Installing the boot loader failed."
     fi
+    from=$(stat -c %s "$LOG")
     arch-chroot "$MNT" /bin/bash -e >>"$LOG" 2>&1 <<EOF || die "Configuring the system failed."
 # Trust Arch's and our signing keys (the keyring packages' hooks may have run too early).
 pacman-key --populate archlinux felineos
@@ -974,7 +1089,8 @@ locale-gen
 useradd -m -G $groups -s /bin/bash -c "$FULLNAME" "$USERNAME"
 passwd -l root
 if [[ $BOOTMODE == uefi ]]; then
-    grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=felineOS
+    # --no-nvram: only the files. The PC's list of systems comes last (uefi_entry).
+    grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=felineOS --no-nvram
     # Second copy at the fallback path, for firmware that forgets boot entries.
     # Not on a shared EFI partition: that path may belong to Windows.
     if [[ $MODE == erase ]]; then
@@ -993,23 +1109,41 @@ for app in "Steam Remote Play" "Steam LAN"; do
     done
 done
 sed -i 's/^ENABLED=no/ENABLED=yes/' /etc/ufw/ufw.conf
+grep -qx ENABLED=yes /etc/ufw/ufw.conf || echo "WARNING: ufw isn't switched on"
 EOF
+    in_log() { tail -c "+$((from + 1))" "$LOG" | awk -v text="$1" 'index($0, text) == 1 { f = 1 } END { exit !f }'; }
+    if in_log "WARNING: ufw rule"; then
+        note "Not every firewall rule for Steam could be set, so Remote Play and copying games from another PC at home may not work. If you need them, run this in a terminal, and the same with \"Steam LAN\": sudo ufw allow from 192.168.0.0/16 to any app \"Steam Remote Play\""
+    fi
+    if in_log "WARNING: ufw isn't"; then
+        note "The firewall couldn't be switched on. Run this in a terminal: sudo ufw enable"
+    fi
 
     # Password via stdin (never on a command line).
     printf '%s:%s\n' "$USERNAME" "$PASS1" | arch-chroot "$MNT" chpasswd >>"$LOG" 2>&1 || die "Setting the password failed."
     PASS1=""
 
     # Keyboard layout for Hyprland: ~/.config/hypr/keyboard.lua, which felineOS's
-    # hyprland.lua loads (Settings > Keyboard changes the same file).
-    if write_keyboard_lua "$MNT/home/$USERNAME/.config/hypr/keyboard.lua"; then
-        arch-chroot "$MNT" chown "$USERNAME:$USERNAME" "/home/$USERNAME/.config" "/home/$USERNAME/.config/hypr" \
-            "/home/$USERNAME/.config/hypr/keyboard.lua" >>"$LOG" 2>&1 || true
+    # hyprland.lua loads (Settings > Keyboard changes the same file). English (US) alone
+    # is the default: no file.
+    if [[ $KB != us || -n $KB_VARIANT || -n $KB2 ]]; then
+        write_keyboard_lua "$MNT/home/$USERNAME/.config/hypr/keyboard.lua" 2>>"$LOG" \
+            || note "Your keyboard layout couldn't be saved for the desktop: it starts, also its lock screen, with English (US). Pick yours in Settings > Keyboard before you lock the screen, your password is typed with it."
+        # (As long as root owns these folders, the desktop can't save anything in them.)
+        [[ ! -e $MNT/home/$USERNAME/.config ]] \
+            || arch-chroot "$MNT" chown -R "$USERNAME:$USERNAME" "/home/$USERNAME/.config" >>"$LOG" 2>&1 \
+            || die "Setting up the folder of $USERNAME failed."
     fi
 
-    # First snapshot = the freshly installed system, then the GRUB menu (which lists snapshots).
+    # First snapshot = the freshly installed system, with a boot menu: without one
+    # it couldn't start after a restore. Then the menu again (it lists the snapshots).
+    progress 94 "Writing the boot menu"
+    arch-chroot "$MNT" grub-mkconfig -o /boot/grub/grub.cfg >>"$LOG" 2>&1 || die "Writing the boot menu failed."
     progress 95 "Taking the first snapshot"
-    arch-chroot "$MNT" snapper --no-dbus -c root create -d "felineOS installed" -u important=yes -c number >>"$LOG" 2>&1 \
-        || log "WARNING: first snapshot failed (see log), continuing"
+    arch-chroot "$MNT" snapper --no-dbus -c root create -d "felineOS installed" -u important=yes -c number >>"$LOG" 2>&1 || {
+        log "WARNING: first snapshot failed (see log), continuing"
+        note "The first snapshot couldn't be made, so Undo has nothing to go back to yet. felineOS works; the next update makes a new snapshot."
+    }
     progress 97 "Writing the boot menu"
     # Twice: grub-btrfs only adds its "snapshots" submenu once its own file exists.
     local _
@@ -1017,9 +1151,18 @@ EOF
         arch-chroot "$MNT" grub-mkconfig -o /boot/grub/grub.cfg >>"$LOG" 2>&1 || die "Writing the boot menu failed."
     done
 
-    progress 100 "Done"
+    # A broken drive often only says so when the data really has to go there.
+    progress 98 "Writing everything to the disk"
+    sync -f "$MNT" "$MNT/efi" >>"$LOG" 2>&1 || die "Not everything could be written to $DISK: the drive may be broken. $HALFWAY"
+    # felineOS is complete. From here on a problem is only a warning: it must not look like
+    # an install that failed ("Try again" would erase it).
     INSTALLED=1
-    cp "$LOG" "$MNT/var/log/felineos-install.log"
+    set +e
+    trap - ERR
+    if [[ $BOOTMODE == uefi ]]; then uefi_entry "$erased"; fi
+
+    progress 100 "Done"
+    cp "$LOG" "$MNT/var/log/felineos-install.log" || log "WARNING: couldn't copy this log into the new system"
     cleanup
     IN_INSTALL=0
 }
@@ -1049,12 +1192,114 @@ pacstrap_progress() {
     done
 }
 
+# The boot files the new system lacks (or has empty), one per line. Checked because
+# pacman, and so pacstrap, ends with success even when making a boot image has failed.
+missing_boot_files() {
+    local file name kernels=0
+    for file in "$MNT"/usr/lib/modules/*/pkgbase; do
+        [[ -f $file ]] || continue
+        kernels=1
+        name=$(<"$file")
+        [[ -s $MNT/boot/vmlinuz-$name ]] || echo "/boot/vmlinuz-$name"
+        [[ -s $MNT/boot/initramfs-$name.img ]] || echo "/boot/initramfs-$name.img"
+    done
+    [[ $kernels == 1 ]] || echo "/boot/vmlinuz-* (there's no kernel at all)"
+}
+
+# Did mkinitcpio finish every boot image that it began in the log after byte $1 (the
+# last try of pacstrap), without an error? It leaves one with errors in place too, or
+# half of one if it was killed, and pacstrap doesn't pass on its exit code.
+images_complete() {
+    tail -c "+$(($1 + 1))" "$LOG" | awk '
+        /^==> Starting build: / { began++ }
+        /^==> Initcpio image generation successful$/ { good++ }
+        END { exit !(good && good == began) }'
+}
+# Make them again, and print what went wrong. Here there is an exit code: if mkinitcpio
+# puts it in other words one day, that only costs a minute.
+make_images() {
+    local out rc=0
+    out=$(arch-chroot "$MNT" mkinitcpio -P 2>&1) || rc=$?
+    echo "$out" >>"$LOG"
+    (( ! rc )) || grep -m 5 '^==> ERROR: ' <<<"$out" || echo "mkinitcpio ended with exit code $rc"
+}
+
+# uefi_entry ERASED: felineOS's entry in the PC's own list of systems to start, first
+# and for the EFI partition used now. grub-install can't be trusted with it: 2.16 adds
+# none if there's one for the same file on any other disk, even on a partition that's
+# gone, and older versions remove the entries of felineOS on other disks.
+# A new entry is always on and comes first. Only then do felineOS's older ones go that
+# start the same file, or none any more: ERASED = the partitions (PARTUUIDs) of the
+# disk that was erased. Entries of other systems and other disks are never changed.
+# If it can't be done, the user hears at the end how to start felineOS. Never fails.
+uefi_entry() {
+    local num=${ESP##*[!0-9]} guid line re first="" nr part existing what way ours="" fallback=$MNT/efi/EFI/BOOT/BOOTX64.EFI
+    local -A entries=()   # number -> "*PARTUUID" ("*": switched on) of all felineOS entries
+    guid=$(lsblk -dnro PARTUUID "$ESP" 2>>"$LOG" || true)
+    efibootmgr -q -c -d "$DISK" -p "$num" -L felineOS -l "$EFI_FILE" >>"$LOG" 2>&1 || true
+
+    # What the firmware made of it (some say yes and forget it):
+    #   BootOrder: 0005,0001
+    #   Boot0005* felineOS<tab>HD(2,GPT,3e271f10-cab4-430a-8273-9ae8f96b0d45,0x1000,0x100000)/\EFI\felineOS\grubx64.efi
+    re='^boot([0-9a-f]{4})(.) felineos'$'\t''.*hd\([0-9]+,gpt,([0-9a-f-]{36}),.*\\efi\\felineos\\grubx64\.efi'
+    while IFS= read -r line; do
+        line=${line,,}
+        if [[ $line =~ ^bootorder:\ ([0-9a-f]{4}) ]]; then
+            first=${BASH_REMATCH[1]}
+        elif [[ $line =~ $re ]]; then
+            entries[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}${BASH_REMATCH[3]}
+        fi
+    done < <(efibootmgr 2>>"$LOG" || true)   # (true: or the ERR trap says "failed" in there)
+
+    if [[ -z $guid || ${entries[${first:-none}]:-} != "*$guid" ]]; then
+        log "WARNING: felineOS isn't first in the PC's list of systems to start (see log), continuing"
+        what="Your PC didn't put felineOS first in its own list of systems to start"
+        [[ -n $guid ]] || what="The installer couldn't check whether felineOS is first in your PC's own list of systems to start"
+        if [[ $MODE == erase ]]; then
+            note "$what. If something else starts (or nothing): switch the PC on again, open its boot menu right away (often F12, F11, F9 or Esc) and pick the disk with felineOS."
+        else
+            # A PC that takes no new entry refuses the command below too. Then the fallback
+            # path is the only way in that needs none, like on a disk of our own. But here the
+            # file of another system can be there: that one stays.
+            if [[ ! -e $fallback ]]; then
+                if arch-chroot "$MNT" grub-install --target=x86_64-efi --efi-directory=/efi --removable >>"$LOG" 2>&1 \
+                    && sync -f "$MNT/efi"; then ours=1; else rm -f -- "$fallback"; fi
+            fi
+            if [[ -n $ours ]]; then
+                way="felineOS or its disk in the PC's boot menu (often F12, F11, F9 or Esc). That's also the way if the command fails."
+            else
+                way="felineOS in the PC's boot menu (often F12, F11, F9 or Esc). If the command fails, your PC takes no new entries, and felineOS isn't in that menu. Then "
+                if [[ -e $MNT/efi/EFI/Microsoft/Boot/bootmgfw.efi ]]; then
+                    way+="let Windows's own entry start felineOS (its menu has Windows in it): in Windows, open Terminal as administrator and run:"$'\n\n'"bcdedit /set \"{bootmgr}\" path $EFI_FILE"
+                else
+                    way+="add $EFI_FILE yourself in the PC's BIOS/UEFI settings (often called \"Add boot option\")."
+                fi
+            fi
+            # (Not from the live USB later: the disk can have another name then.)
+            note "$what, so your other system will probably start. Before you restart, run this in a terminal (Super+Return opens one):"$'\n\n'"sudo efibootmgr -c -d $DISK -p $num -L felineOS -l '$EFI_FILE'"$'\n\n'"If the other system still starts then, pick $way"
+        fi
+        return 0
+    fi
+
+    # (A partition of the erased disk can still exist on a copy of that disk.)
+    existing=$(lsblk -nro PARTUUID 2>>"$LOG") || {
+        log "WARNING: couldn't read the IDs of all partitions: old felineOS entries can stay in the PC's list of systems to start"
+        return 0
+    }
+    for nr in "${!entries[@]}"; do
+        [[ $nr != "$first" ]] || continue
+        part=${entries[$nr]:1}
+        if [[ $part == "$guid" || ( $1 == *"$part"* && $existing != *"$part"* ) ]]; then
+            efibootmgr -q -b "$nr" -B >>"$LOG" 2>&1 || log "WARNING: couldn't remove the old felineOS entry $nr"
+        fi
+    done
+}
+
 write_keyboard_lua() {
     local layouts=$KB variants=$KB_VARIANT options=""
     if [[ -n $KB2 ]]; then
         layouts+=",$KB2"; variants+=","; options="grp:alt_shift_toggle"
     fi
-    [[ $layouts == us && -z $variants ]] && return 1   # the default: no file
     mkdir -p "${1%/*}"
     cat >"$1" <<EOF
 -- Keyboard layout (chosen in the felineOS installer; change it in Settings > Keyboard).
@@ -1066,30 +1311,43 @@ EOF
 probe() {
     detect_bootmode
     find_live_disks
-    local internet=false tz kb kb2 disks_json="[]" name size model info parts
+    local internet=false tz kb kb2 disks_json="[]" name size model info parts unread rows
     has_internet && internet=true
     tz=$(tz_guess)
     read -r kb kb2 <<<"$(kb_guess "$tz")"
+    rows=$(list_disks) || die "$NO_DISK_LIST"
     while read -r name size model; do
+        [[ -n $name ]] || continue
         check_erase "$name"
         check_alongside "$name"
-        parts=$(lsblk -Jbpo NAME,SIZE,FSTYPE,LABEL,PARTTYPENAME,TYPE "$name" 2>/dev/null \
-                | jq '[.blockdevices[0].children // [] | .[] | select(.type == "part")
-                       | {name, size, fstype: (.fstype // ""), label: (.label // ""), type: (.parttypename // "")}]' \
-                || echo '[]')
+        # (An empty list means an empty disk. So if this fails, that has to be known: the
+        # window would call a full disk empty, just when you pick the one to erase.)
+        # (A disk can be full without having partitions: a file system, LUKS, LVM or RAID on the
+        # disk itself. That's one entry, the size of the disk. And lsblk shows a disk with read
+        # errors as an empty one: read a little of it.)
+        unread=false
+        parts=$(lsblk -Jbpo NAME,SIZE,FSTYPE,LABEL,PARTTYPENAME,TYPE "$name" 2>>"$LOG" \
+                | jq 'def p: {name, size, fstype: (.fstype // ""), label: (.label // ""), type: (.parttypename // "")};
+                       .blockdevices[0] as $d | [$d.children // [] | .[] | select(.type == "part") | p]
+                       | if length == 0 and ($d.fstype or ($d.children // []) != []) then [$d | p] else . end') \
+            && head -c 4096 "$name" >/dev/null 2>>"$LOG" || {
+            parts='[]' unread=true
+            ERASE_PROBLEM="Couldn't read what's on $name, so it can't be chosen. Restart the live USB and try again."
+            ALONG_PROBLEM=$ERASE_PROBLEM
+        }
         info=$(jq -cn --arg name "$name" --arg id "$(disk_id "$name")" --argjson size "$size" --arg model "$model" \
             --arg ep "$ERASE_PROBLEM" --arg ap "$ALONG_PROBLEM" --arg esp "$ESP" \
-            --argjson free "$FREE_BYTES" --argjson bitlocker "$BITLOCKER" --argjson parts "$parts" \
+            --argjson free "$FREE_BYTES" --argjson bitlocker "$BITLOCKER" --argjson parts "$parts" --argjson unread "$unread" \
             '{name: $name, id: $id, size: $size, model: $model,
               erase_problem: $ep, alongside_problem: $ap,
-              esp: $esp, free: $free, bitlocker: ($bitlocker == 1), parts: $parts}')
+              esp: $esp, free: $free, bitlocker: ($bitlocker == 1), parts: $parts, unread: $unread}')
         disks_json=$(jq -c --argjson d "$info" '. + [$d]' <<<"$disks_json")
-    done < <(list_disks)
+    done <<<"$rows"
     jq -cn --arg boot "$BOOTMODE" --argjson sb "$SECUREBOOT" --argjson net "$internet" \
         --arg tz "$tz" --arg kb "$kb" --arg kb2 "${kb2:-}" --argjson disks "$disks_json" --argjson min "$MIN_DISK_GIB" \
-        --arg nonlatin "$NONLATIN_LAYOUTS" \
+        --arg nonlatin "$NONLATIN_LAYOUTS" --arg left "$(left_out)" \
         '{bootmode: $boot, secureboot: ($sb == 1), internet: $net, tz_guess: $tz, kb_guess: $kb, kb2_guess: $kb2,
-          nonlatin: ($nonlatin | split(" ") | map(select(. != ""))), min_gib: $min, disks: $disks}'
+          nonlatin: ($nonlatin | split(" ") | map(select(. != ""))), min_gib: $min, disks: $disks, left_out: $left}'
 }
 
 layouts() {
@@ -1135,7 +1393,8 @@ case ${1:-text} in
         gui_answers
         install_system
         jq -cn --arg mode "$MODE" --arg user "$USERNAME" --arg broken "$BROKEN_LIBS" \
-            '{mode: $mode, user: $user, broken_libs: ($broken | split("\n") | map(select(. != "")))}' \
+            '{mode: $mode, user: $user, broken_libs: ($broken | split("\n") | map(select(. != ""))), notes: $ARGS.positional}' \
+            --args "${NOTES[@]}" \
             | sed 's/^/@@DONE /' || true ;;
     text|--text)
         need_root "$@"
@@ -1154,6 +1413,7 @@ case ${1:-text} in
         if [[ -n $BROKEN_LIBS ]]; then
             ask --msgbox "Good to know: Arch Linux is in the middle of an update, and these programs can't start yet:\n\n$BROKEN_LIBS\n\nThis fixes itself: in a few hours, click the update button in the top bar (or run 'sudo pacman -Syu')." 20 78 || true
         fi
+        for note in "${NOTES[@]}"; do ask --msgbox "$note" 24 78 || true; done
         if ask --yesno "felineOS is installed!\n\nRemove the USB stick when the screen goes dark, then log in as '$USERNAME'.\n\nReboot now?" 13 60; then
             systemctl reboot
         fi ;;

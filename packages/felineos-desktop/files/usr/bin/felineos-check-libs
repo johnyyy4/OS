@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """felineos-check-libs: find programs whose shared libraries are missing.
 
-Usage: felineos-check-libs [ROOT]
+Usage: felineos-check-libs [--verbose] [ROOT]
 
 ROOT is a system to check: / (the default), a system mounted elsewhere (the
 installer checks /mnt), or archiso's work/x86_64/airootfs. Every program and
@@ -18,7 +18,9 @@ installer and the update button (both warn).
 
 Only real breakage fails the check: a needed library that is missing while
 another version of it is installed. Libraries of optional features that
-aren't installed at all (pacman optdepends) are normal and only counted.
+aren't installed at all (pacman optdepends) are normal and only counted;
+--verbose lists them. (A package that lost a library it really needs would look
+the same, so those programs aren't promised to start.)
 
 Exit status: 0 = all good, 1 = a program is broken (listed on stdout).
 Only the Python standard library is used (build hosts may not have pyelftools).
@@ -215,9 +217,11 @@ def main():
     if sys.argv[1:] in (["-h"], ["--help"]):
         print(__doc__)
         return 0
-    if len(sys.argv) > 2:
-        sys.exit("usage: felineos-check-libs [ROOT]")
-    root = os.path.abspath(sys.argv[1] if len(sys.argv) == 2 else "/")
+    args = [a for a in sys.argv[1:] if a != "--verbose"]
+    verbose = len(args) < len(sys.argv) - 1
+    if len(args) > 1 or any(a.startswith("-") for a in args):
+        sys.exit("usage: felineos-check-libs [--verbose] [ROOT]")
+    root = os.path.abspath(args[0] if args else "/")
     if not os.path.isdir(os.path.join(root, "usr")):
         sys.exit(f"felineos-check-libs: {root} doesn't look like a system (no usr/)")
     conf_dirs = ld_conf_dirs(root)
@@ -328,23 +332,31 @@ def main():
         return any(dep == owner_of_other or owner_of_other in pkgdb["provider"].get(dep, ())
                    for dep in pkgdb["depends"].get(owner, ()))
 
-    broken, optional = [], 0
+    broken, optional, optional_libs = [], [], set()
     for path in sorted(problems):
         cls, machine, dirs, names = problems[path]
         for name in names:
             other = other_version(name, dirs, cls, machine)
+            pkg = pkgdb["owner"].get(path) if pkgdb else None
+            who = f"  {path}{f' ({pkg})' if pkg else ''} needs {name}"
             if other and depends_on(path, resolve_inside(root, other)):
-                pkg = pkgdb["owner"].get(path) if pkgdb else None
-                broken.append(f"  {path}{f' ({pkg})' if pkg else ''} needs {name}, but only {other} is installed")
+                broken.append(f"{who}, but only {other} is installed")
             else:
-                optional += 1
+                optional.append(f"{who} (not installed)")
+                optional_libs.add(name)
+    if verbose and optional:
+        print("Libraries of optional features that aren't installed:")
+        print("\n".join(optional))
     if broken:
         print(f"felineos-check-libs: {len(broken)} broken (a library was updated, the program wasn't rebuilt for it yet):")
         print("\n".join(broken))
         print("Arch is in the middle of updating these; the fixed packages usually follow within hours. Update again later.")
         return 1
-    # (optional: libraries of optional features that aren't installed; normal.)
-    print(f"felineos-check-libs: OK, every program can start ({checked} programs and libraries checked)")
+    if optional:
+        print(f"felineos-check-libs: OK, no update left a program broken ({checked} programs and libraries checked)")
+        print(f"(Libraries of optional features that aren't installed: {len(optional_libs)}. That's normal{'' if verbose else '; --verbose lists them'}.)")
+    else:
+        print(f"felineos-check-libs: OK, every program can start ({checked} programs and libraries checked)")
     return 0
 
 

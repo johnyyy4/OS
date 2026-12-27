@@ -1,0 +1,1391 @@
+#!/usr/bin/env bash
+# felineos-report: collect information for a bug report, on this PC only.
+#
+# Gathers what a felineOS developer usually asks for (versions, graphics card,
+# displays, errors of this boot, Hyprland and Quickshell logs, crash reports,
+# failed services, the installer's log...), removes personal details, and saves
+# it as ~/felineos-report-DATE_TIME.txt (only you can read it). The text is also
+# copied, ready to paste into a bug report, and a notification can open it.
+#
+# Nothing is ever uploaded: this script makes no network request. Read the file
+# before you post it anywhere.
+#
+# Removed (replaced by a tag such as <user>): user name, real name, home folder
+# (-> ~), computer name, machine ID, Wi-Fi and VPN names, Bluetooth device
+# names, names of USB drives where they are mounted, MAC and IP addresses (not
+# 127.x and ::1), email addresses, serial numbers, disk and partition IDs, Steam
+# IDs, and secrets: what follows "password=", "--token", "Authorization:" and
+# the like, logins in web addresses (https://user:pass@...), private keys,
+# well-known kinds of access tokens, and the arguments of commands run with
+# sudo. Lines of the installer's log that mention a password or a secret are
+# left out. Names that are very short or everyday words are only partly removed.
+# If that happens or a lookup fails (NetworkManager not running...), the report
+# says what to check by hand.
+#
+# Usage:
+#   felineos-report            collect, save, copy, notify (Settings > Report a problem)
+#   felineos-report --stdout   print the report instead (nothing saved or copied)
+#
+# Tests: FELINEOS_REPORT_FAKE=FILE.json replaces the personal details looked up
+# on this PC with the ones in FILE (keys: home, label, user, name, host, ssid,
+# vpn, bt, id, serial, uuid, mac; each a list of strings).
+set -uo pipefail
+umask 077
+
+usage() { sed -n '2,/^set -uo/{/^set -uo/d;s/^# \{0,1\}//;p}' "$0"; }
+
+STDOUT=0
+case ${1:-} in
+    "") ;;
+    --stdout) STDOUT=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "felineos-report: unknown option '$1' (see --help)" >&2; exit 2 ;;
+esac
+[[ $# -le 1 ]] || { echo "felineos-report: too many arguments (see --help)" >&2; exit 2; }
+
+# Command output in English: easier for whoever reads the report.
+export LC_ALL=C.UTF-8
+
+# Say why there's no report, also in the terminal, and stop.
+fail() {
+    notify -u critical "Report failed: nothing was saved" "$1"
+    echo "felineos-report: $1" >&2
+    exit 1
+}
+
+LIMIT=10   # seconds per command: a hung tool must not hang the report
+RUNTIME=${XDG_RUNTIME_DIR:-/run/user/$UID}
+
+notify() { (( STDOUT )) || notify-send -a felineOS "$@" 2>/dev/null || true; }
+
+[[ -n ${HOME:-} ]] || fail "HOME isn't set, so there's no home folder to look in or save to."
+
+# Run a command with a time limit and print its output (and its errors: they
+# explain what's missing). Never silent: a missing tool, a timeout, a failure
+# or no output at all each print a line saying so.
+try() {
+    local out rc
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "(not available: $1 isn't installed)"
+        return
+    fi
+    out=$(timeout -k 2 "${TRY_LIMIT:-$LIMIT}" "$@" 2>&1); rc=$?
+    [[ -z $out ]] || printf '%s\n' "$out"
+    if (( rc == 124 || rc == 137 )); then
+        echo "(not available: $1 didn't finish within ${TRY_LIMIT:-$LIMIT} s)"
+    elif (( rc != 0 )) && [[ -z $out ]]; then
+        echo "(not available: $1 failed with exit status $rc)"
+    elif (( rc != 0 )); then
+        echo "($1 exited with status $rc)"
+    elif [[ -z $out ]]; then
+        echo "(no output)"
+    fi
+}
+
+# Last N lines of a file, or why it can't be read.
+tail_file() {
+    local n=$1 f=$2
+    if [[ ! -e $f ]]; then echo "(not available: $f doesn't exist)"
+    elif [[ ! -r $f ]]; then echo "(not available: no permission to read $f)"
+    elif [[ ! -s $f ]]; then echo "(empty: $f)"
+    else
+        echo "($f, last $n lines, changed $(date -r "$f" '+%F %T'))"
+        part "$f" tail -n "$n" -- "$f"
+    fi
+}
+
+# Print the output of a command that reads part of a file, or a note saying
+# why there's none: never an empty gap under a heading.
+part() {
+    local what=$1 out rc
+    shift
+    out=$(timeout "$LIMIT" "$@" 2>&1); rc=$?
+    [[ -z $out ]] || printf '%s\n' "$out"
+    if (( rc == 124 || rc == 137 )); then echo "(reading $what took longer than $LIMIT s; stopped)"
+    elif (( rc != 0 )); then echo "(reading $what failed with exit status $rc)"
+    elif [[ -z $out ]]; then echo "(nothing found: $what)"
+    fi
+}
+
+# The newest existing file among the arguments (or nothing).
+newest() {
+    local f best=""
+    for f in "$@"; do
+        [[ -f $f ]] || continue
+        if [[ -z $best || $f -nt $best ]]; then best=$f; fi
+    done
+    printf '%s' "$best"
+}
+
+# Section titles start with a random marker so the filter can tell them from
+# log lines (a log can't guess it): titles are kept as they are, the rest is
+# filtered.
+MARK=felineos-report-$SRANDOM$SRANDOM
+section() {
+    printf '%s %s\n' "$MARK" "$1"
+    shift
+    "$@"
+    printf '\n'
+}
+
+s_system() {
+    if [[ -r /etc/os-release ]]; then cat /etc/os-release
+    else echo "(not available: /etc/os-release can't be read)"; fi
+    echo "Kernel: $(uname -r 2>&1)"
+    # Not "Session:": the filter removes the value after a word like "session".
+    echo "Desktop: ${XDG_CURRENT_DESKTOP:-unknown} (${XDG_SESSION_TYPE:-unknown})"
+}
+
+# Options that hold a secret (a LUKS key, a password...) lose their value; IDs
+# and addresses in the rest are removed by the filter like everywhere else.
+s_cmdline() {
+    local word key words=() out=()
+    if ! read -ra words </proc/cmdline; then echo "(not available: /proc/cmdline can't be read)"; return; fi
+    for word in "${words[@]}"; do
+        key=${word%%=*}
+        key=${key,,}
+        # "cryptkey=", "rd.luks.key=", "password=", "auth_token=" (not "keymap=").
+        if [[ $word == *=* ]] && [[ $key =~ pass|pwd|secret|token|cred \
+              || $key =~ (^|[._-])(crypt)?key(file)?$ || $key =~ (^|[._-])auth ]]; then
+            word="${word%%=*}=<removed>"
+        fi
+        out+=("$word")
+    done
+    echo "${out[*]:-(empty)}"
+}
+
+s_packages() {
+    local all
+    all=$(try pacman -Q)
+    # The felineOS packages and the ones most bugs depend on (kernel, graphics
+    # drivers, compositor, shell); notes from try() start with "(".
+    grep -E '^(felineos-[^ ]+|hyprland[^ ]*|xdg-desktop-portal-hyprland|aquamarine|hyprutils|hyprgraphics|hyprlang|quickshell[^ ]*|qt6-base|qt6-declarative|wayland|mesa|lib32-mesa|vulkan-[^ ]+|lib32-vulkan-[^ ]+|nvidia[^ ]*|lib32-nvidia[^ ]*|linux|linux-(lts|zen|hardened|rt|cachyos)[^ ]*|linux-firmware[^ ]*|amd-ucode|intel-ucode|pipewire|wireplumber|steam|gamemode|mangohud|power-profiles-daemon|networkmanager|systemd) |^\(' \
+        < <(printf '%s\n' "$all") || echo "(none of the listed packages found)"
+}
+
+s_gpu() {
+    local out
+    out=$(try lspci -nnk)
+    if [[ $out == "("* ]]; then printf '%s\n' "$out"; return; fi
+    # Each device: its line plus the indented lines under it (driver in use).
+    out=$(awk '/^[^ \t]/ { show = /VGA|3D controller|Display controller/ } show' < <(printf '%s\n' "$out"))
+    printf '%s\n' "${out:-(no graphics card found by lspci)}"
+}
+
+s_vulkan() {
+    if ! command -v vulkaninfo >/dev/null 2>&1; then
+        echo "(not available: vulkaninfo isn't installed; package vulkan-tools)"
+        return
+    fi
+    try vulkaninfo --summary
+}
+
+s_displays() {
+    try hyprctl monitors
+}
+
+s_hyprland_version() {
+    try hyprctl version
+}
+
+s_look_power() {
+    echo "Theme:"
+    try felineos-theme current
+    echo "Power mode:"
+    try felineos-powermode status
+    echo "Power profile (power-profiles-daemon):"
+    try powerprofilesctl get
+}
+
+s_failed() {
+    echo "System services:"
+    try systemctl --failed --no-pager
+    echo "Your services:"
+    try systemctl --user --failed --no-pager
+}
+
+s_libs() {
+    # The check reads every program on the PC: on a cold disk that takes longer
+    # than the usual limit.
+    TRY_LIMIT=60 try felineos-check-libs
+}
+
+s_snapper() {
+    # Works without root only if snapper's config allows this user; otherwise
+    # snapper's own error says why.
+    try snapper list
+}
+
+s_journal() {
+    # Without root, journalctl shows only your own messages unless you're in
+    # the wheel, adm or systemd-journal group; its hint (kept) says so.
+    try journalctl -b -p err --no-pager -n 200
+}
+
+s_felineos_log() {
+    # Our own programs log warnings and notices, not errors.
+    try journalctl -b -t felineos-lock -t felineos-theme -t felineos-island --no-pager -n 100
+}
+
+s_hyprland_log() {
+    local dir=$RUNTIME/hypr f=""
+    if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then f=$dir/$HYPRLAND_INSTANCE_SIGNATURE/hyprland.log; fi
+    [[ -n $f && -f $f ]] || f=$(newest "$dir"/*/hyprland.log)
+    if [[ -z $f ]]; then echo "(not available: no Hyprland log in $dir)"; return; fi
+    tail_file 150 "$f"
+}
+
+s_hyprland_crash() {
+    local dir=${XDG_CACHE_HOME:-$HOME/.cache}/hyprland f n
+    f=$(newest "$dir"/hyprlandCrashReport*.txt)
+    if [[ -z $f ]]; then echo "(none: Hyprland hasn't crashed, no report in $dir)"; return; fi
+    n=$(compgen -G "$dir/hyprlandCrashReport*.txt" | wc -l)
+    echo "($n crash report(s); the newest, $f, from $(date -r "$f" '+%F %T'), first 150 lines)"
+    # The top has the signal, the versions and the backtrace.
+    if [[ ! -r $f ]]; then echo "(not available: no permission to read $f)"
+    elif [[ ! -s $f ]]; then echo "(empty: $f)"
+    else part "$f" head -n 150 -- "$f"; fi
+}
+
+# Quickshell 0.x writes each instance's log to
+# $XDG_RUNTIME_DIR/quickshell/by-id/ID/log.log (plain text; `qs log` reads the
+# binary log.qslog next to it). The first lines say which config it runs (the
+# panel, the island, the welcome window). Instances that already quit keep
+# their folder until logout, which is what we want after a crash.
+s_quickshell_logs() {
+    local dir=$RUNTIME/quickshell/by-id d logs=() n=0
+    for d in "$dir"/*/log.log; do [[ -f $d ]] && logs+=("$d"); done
+    if (( ${#logs[@]} == 0 )); then echo "(not available: no Quickshell logs in $dir)"; return; fi
+    # Newest first, at most 4.
+    while IFS= read -r d; do
+        (( n++ < 4 )) || break
+        echo "--- $d (changed $(date -r "$d" '+%F %T'))"
+        if [[ ! -r $d ]]; then echo "(not available: no permission to read $d)"; continue; fi
+        if [[ ! -s $d ]]; then echo "(empty: $d)"; continue; fi
+        part "the start of $d" head -n 3 -- "$d"
+        echo "[...]"
+        part "the end of $d" tail -n 60 -- "$d"
+    done < <(ls -t -- "${logs[@]}" 2>/dev/null)
+    (( n > 0 )) || echo "(not available: couldn't list $dir)"
+}
+
+s_quickshell_crash() {
+    local dir=${XDG_CACHE_HOME:-$HOME/.cache}/quickshell/crashes f
+    f=$(newest "$dir"/*/report.txt)
+    if [[ -z $f ]]; then echo "(none: no Quickshell crash report in $dir)"; return; fi
+    echo "(the newest, $f, from $(date -r "$f" '+%F %T'))"
+    # What crashed and where (the build and system parts are in other sections),
+    # then the end of its log.
+    if [[ ! -r $f ]]; then echo "(not available: no permission to read $f)"; return; fi
+    if [[ ! -s $f ]]; then echo "(empty: $f)"; return; fi
+    part "an \"===== Instance\" or \"===== Stacktrace\" part in $f" \
+        awk '/^===== /{ show = /Instance|Stacktrace/ } show && n++ < 100' "$f"
+    echo "[...]"
+    part "the end of $f" tail -n 40 -- "$f"
+}
+
+# The installer's log has the user name and the computer name (the filter
+# removes them) and could have a password in an error message: such lines are
+# left out entirely.
+s_installer_log() {
+    local f=/var/log/felineos-install.log
+    if [[ ! -e $f ]]; then echo "(none: $f doesn't exist; felineOS wasn't installed with the felineOS installer)"; return; fi
+    tail_file 150 "$f" | awk '
+        tolower($0) ~ /pass(word|wd|phrase)|(^|[^a-z])pass[0-9]*([^a-z]|$)|secret|token|credential|private.?key|(^|[^a-z])key=/ { dropped++; next }
+        { print }
+        END { if (dropped) printf "(%d line(s) that mentioned a password or a secret were left out)\n", dropped }'
+}
+
+collect() {
+    section "System"                         s_system
+    section "Kernel command line"            s_cmdline
+    section "Packages"                       s_packages
+    section "Graphics card"                  s_gpu
+    section "Vulkan"                         s_vulkan
+    section "Displays"                       s_displays
+    section "Hyprland version"               s_hyprland_version
+    section "Theme and power mode"           s_look_power
+    section "Failed services"                s_failed
+    section "Programs with missing libraries" s_libs
+    section "Snapshots (snapper)"            s_snapper
+    section "Errors since this boot (journal)" s_journal
+    section "felineOS messages since this boot (journal)" s_felineos_log
+    section "Hyprland log"                   s_hyprland_log
+    section "Hyprland crash report"          s_hyprland_crash
+    section "Quickshell logs"                s_quickshell_logs
+    section "Quickshell crash report"        s_quickshell_crash
+    section "Installer log"                  s_installer_log
+}
+
+# The privacy filter: reads the collected text (file in argv[1]), writes the
+# report with a header. Known personal values are looked up here, so they
+# never appear on a command line.
+read -r -d '' SCRUB <<'PY'
+import errno
+import glob
+import ipaddress
+import json
+import os
+import pwd
+import re
+import socket
+import subprocess
+import sys
+import time
+import unicodedata
+
+CAP = 300 * 1024  # bytes: big enough for the logs, small enough to paste
+LINE_MAX = 4000   # characters: longer lines are cut before filtering, so no
+                  # pattern ever has to scan a huge line
+LOOKUP_BUDGET = 30  # seconds for all lookups: felineos-report stops the filter after 60
+
+# Defaults identify no one, and replacing them would mangle the report
+# ("ID=arch", "/usr/share/felineos"): kept as they are.
+COMMON = {"felineos", "localhost", "archlinux", "arch", "linux", "archiso",
+          "root", "user", "admin", "computer", "pc", "desktop", "laptop",
+          "home", "default", "none", "unknown", "n/a", "0", "localhost.localdomain"}
+
+# Everyday English and log words. A name that is one of them (a Wi-Fi called
+# "a" or "error", a user called "guest") is shared by countless people, and
+# replacing it everywhere would wreck the text ("<ssid1> problem occurred")
+# while still giving it away: such names are kept and listed in the header
+# for the user to check.
+WORDS = set("""
+a an the and or but if of to in on at by for from with as is are was were be
+been am do does did not no yes so up out off over under into onto about after
+before then than this that these those it its he she we you they me my your
+our his her them us i what who when where why how all any some one two three
+new old good bad big small first last next more most less very can will would
+should could may might must shall just only also here there now work office
+guest test free open public private wifi network router internet hotspot
+phone mobile android iphone tv car kitchen house room living bedroom family
+error errors warning warn info debug notice critical fatal fail failed failure
+ok okay success true false null nil void on enabled disabled start started
+stop stopped running active inactive dead auto manual service device system
+kernel session wireless wlan eth ethernet lan wan usb bluetooth audio sound
+video display monitor screen input output client server host port link
+connected disconnected connection timeout version update upgrade package file
+files config settings data log logs boot power battery sleep suspend resume
+hyprland systemd networkmanager pipewire wireplumber quickshell steam mesa
+nvidia amd intel vulkan wayland xwayland gnome kde
+""".split())
+
+# Placeholders firmware writes instead of a real serial number.
+FAKE_SERIALS = {"0", "none", "default string", "to be filled by o.e.m.",
+                "not specified", "system serial number", "0123456789"}
+
+# USB controllers have their PCI address or driver name as serial number.
+NOT_SERIAL = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]|[\w-]*hcd[\w.-]*")
+
+WHAT = {"user": "Your user name", "name": "Part of your real name",
+        "host": "Your computer name", "ssid": "One of your Wi-Fi network names",
+        "vpn": "One of your VPN names", "bt": "One of your Bluetooth device names",
+        "serial": "A serial number", "id": "The machine ID", "uuid": "A disk ID",
+        "mac": "A MAC address"}
+
+# Lookups that didn't work: their values can't be removed, so the header
+# says what to check by hand.
+FAILED = []
+DEADLINE = time.monotonic() + LOOKUP_BUDGET
+
+
+def run(cmd, timeout=5, failed=None, harmless=None):
+    """Output of CMD, or None if it failed; then, if FAILED=(what, check) is
+    given, the header says so. An error message containing HARMLESS isn't a
+    failure: the output is empty."""
+    left = DEADLINE - time.monotonic()
+    why = None
+    if left <= 1:
+        why = "ran out of time"
+    else:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                               timeout=min(timeout, left), stdin=subprocess.DEVNULL)
+        except FileNotFoundError:
+            why = cmd[0] + " isn't installed"
+        except subprocess.TimeoutExpired:
+            why = "%s didn't answer within %d s" % (cmd[0], min(timeout, left))
+        except (OSError, subprocess.SubprocessError) as e:
+            why = "%s couldn't run: %s" % (cmd[0], e.__class__.__name__)
+        else:
+            if r.returncode == 0:
+                return r.stdout
+            if harmless and harmless in r.stdout + r.stderr:
+                return ""
+            why = "%s failed with exit status %d" % (cmd[0], r.returncode)
+    if failed:
+        lookup(failed, why)
+    return None
+
+
+def lookup(failed, why):
+    what, check = failed
+    FAILED.append("Couldn't %s (%s): check the report for %s yourself before sharing it."
+                  % (what, why, check))
+
+
+def read(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def unescaped(s):
+    """S with \\x20 and the like decoded, as lsblk writes them."""
+    view = View(s)
+    view.decode()
+    return view.s
+
+
+def nm_fields(line):
+    """Split a line of `nmcli -t`: ':' separates, '\\' escapes."""
+    fields, cur, i = [], "", 0
+    while i < len(line):
+        c = line[i]
+        if c == "\\" and i + 1 < len(line):
+            cur += line[i + 1]
+            i += 2
+            continue
+        if c == ":":
+            fields.append(cur)
+            cur = ""
+        else:
+            cur += c
+        i += 1
+    fields.append(cur)
+    return fields
+
+
+def gather():
+    k = {key: [] for key in ("home", "label", "user", "name", "host", "ssid", "vpn", "bt",
+                             "id", "serial", "uuid", "mac")}
+    try:
+        pw = pwd.getpwuid(os.getuid())
+        k["user"].append(pw.pw_name)
+        k["home"].append(pw.pw_dir)
+        full = pw.pw_gecos.split(",")[0].strip()
+        if full:
+            k["name"].append(full)
+            k["name"] += [p for p in full.split() if len(p) >= 3]
+    except KeyError:
+        lookup(("look up your user account", "your user name and real name"),
+               "it isn't in the user list")
+    for var in ("USER", "LOGNAME"):
+        k["user"].append(os.environ.get(var, ""))
+    k["home"].append(os.environ.get("HOME", ""))
+
+    k["host"] += [read("/etc/hostname"), socket.gethostname(), os.uname().nodename]
+    try:
+        hn = json.loads(run(["hostnamectl", "--json=short"], 5,
+                            ("ask hostnamectl for your computer's names",
+                             "your computer's \"pretty\" name")) or "{}")
+        k["host"] += [hn.get(x) or "" for x in ("Hostname", "StaticHostname", "PrettyHostname")]
+    except (ValueError, AttributeError):
+        lookup(("read hostnamectl's answer", "your computer's \"pretty\" name"),
+               "it wasn't the expected JSON")
+    k["host"] += [h.split(".")[0] for h in k["host"] if h]
+
+    ids = [read("/etc/machine-id"), read("/var/lib/dbus/machine-id"),
+           read("/proc/sys/kernel/random/boot_id")]
+    if not ids[0] and not ids[1]:
+        lookup(("read the machine ID", "a 32-character hexadecimal ID"),
+               "/etc/machine-id can't be read")
+    k["id"] += ids
+
+    conns = run(["nmcli", "-t", "-f", "NAME,TYPE,UUID", "connection", "show"], 5,
+                ("list your saved Wi-Fi and VPN connections", "their names"))
+    wifi = []
+    for line in (conns or "").splitlines():
+        f = nm_fields(line)
+        if len(f) < 3:
+            continue
+        name, ctype, uuid = f[0], f[1], f[2]
+        if ctype == "802-11-wireless":
+            k["ssid"].append(name)
+            wifi.append(uuid)
+        elif ctype in ("vpn", "wireguard"):
+            k["vpn"].append(name)
+    visible = run(["nmcli", "-t", "-f", "SSID", "device", "wifi", "list", "--rescan", "no"], 5,
+                  ("list the Wi-Fi networks in range", "nearby Wi-Fi names"))
+    for line in (visible or "").splitlines():
+        k["ssid"].append(nm_fields(line)[0])
+
+    # Without an adapter or with the service off, bluetoothctl would only wait
+    # for an answer that never comes.
+    bluetooth = (glob.glob("/sys/class/bluetooth/hci*")
+                 and run(["systemctl", "is-active", "bluetooth.service"], 3, harmless="inactive") != "")
+    devices = show = None
+    if bluetooth:
+        devices = run(["bluetoothctl", "devices"], 3,
+                      ("list your Bluetooth devices", "Bluetooth device names and addresses"))
+        # No Bluetooth adapter: no adapter name to remove.
+        show = run(["bluetoothctl", "show"], 3,
+                   ("read your Bluetooth adapter's name", "your computer's Bluetooth name"),
+                   harmless="No default controller")
+    for line in (devices or "").splitlines():
+        m = re.match(r"Device ([0-9A-Fa-f:]{17}) (.+)", line)
+        if m:
+            k["mac"].append(m.group(1))
+            k["bt"].append(m.group(2))
+    for line in (show or "").splitlines():
+        m = re.match(r"\s*(?:Name|Alias): (.+)", line)
+        if m:
+            k["host"].append(m.group(1))
+
+    monitors = run(["hyprctl", "monitors", "all", "-j"], 5,
+                   ("list your displays", "display serial numbers"))
+    try:
+        for mon in json.loads(monitors or "[]"):
+            k["serial"].append(str(mon.get("serial") or ""))
+    except (ValueError, AttributeError):
+        lookup(("read hyprctl's list of displays", "display serial numbers"),
+               "it wasn't the expected JSON")
+    for line in (run(["lsblk", "-rno", "SERIAL,WWN,UUID,PARTUUID,PTUUID"], 5,
+                     ("list your disks", "disk serial numbers and IDs")) or "").splitlines():
+        for v in line.split(" "):
+            k["serial"].append(unescaped(v))
+    for line in (run(["lsblk", "-rno", "LABEL"], 5,
+                     ("list your drives' names", "names of USB drives")) or "").splitlines():
+        k["label"].append(unescaped(line.strip()))
+    # A drive without a label is mounted under its ID, one that shares its
+    # label under a changed name.
+    k["label"] += [os.path.basename(p) for p in glob.glob("/run/media/*/*")]
+    # Unreadable files here aren't reported: the DMI serials are readable only
+    # by root, and nothing this script collects as you shows them either.
+    for pattern in ("/sys/class/block/*/device/serial", "/sys/class/nvme/*/serial",
+                    "/sys/bus/usb/devices/*/serial", "/sys/class/dmi/id/product_serial",
+                    "/sys/class/dmi/id/board_serial", "/sys/class/dmi/id/chassis_serial",
+                    "/sys/class/dmi/id/product_uuid"):
+        for p in glob.glob(pattern):
+            k["serial"].append(read(p))
+    for p in glob.glob("/sys/class/net/*/address"):
+        k["mac"].append(read(p))
+
+    # One call per saved Wi-Fi network: last, so that many slow ones can't
+    # use up the time of the lookups above.
+    no_ssid = 0
+    for uuid in wifi:
+        ssid = run(["nmcli", "-g", "802-11-wireless.ssid", "connection", "show", "uuid", uuid], 3)
+        if ssid is None:
+            no_ssid += 1
+        else:
+            k["ssid"].append(ssid.strip())
+    if no_ssid:
+        lookup(("read the network name of %d saved Wi-Fi connection(s)" % no_ssid,
+                "Wi-Fi names that differ from the connection names"),
+               "nmcli failed or didn't answer in time")
+    return k
+
+
+def load_fake(path):
+    with open(path) as f:
+        data = json.load(f)
+    return {key: [str(v) for v in data.get(key, [])] for key in ["home", "label"] + list(WHAT)}
+
+
+# Chinese, Japanese, Korean and Thai letters.
+NO_SPACES = re.compile("[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+
+
+def clean(k):
+    """Drop empty, duplicate and harmless values; return the replacement plan."""
+    seen, plan, notes = set(), [], []
+    count = {}
+    for cat in ("user", "name", "host", "ssid", "vpn", "bt", "id", "serial", "uuid", "mac"):
+        for v in k.get(cat, []):
+            v = v.strip()
+            if not v or v.casefold() in seen:
+                continue
+            low = v.casefold()
+            if cat == "mac":
+                hexonly = re.sub(r"[:-]", "", v)
+                if re.fullmatch(r"[0-9A-Fa-f]{12}", hexonly) and hexonly.strip("0"):
+                    # The address without separators, e.g. in a USB network
+                    # card's name (enx001122334455); with separators the
+                    # pattern below finds it.
+                    seen.add(low)
+                    plan.append((hexonly, "<mac>", "substring"))
+                continue
+            if cat == "serial" and (low in FAKE_SERIALS or len(set(low)) == 1 or NOT_SERIAL.fullmatch(low)):
+                continue
+            if cat not in ("serial", "id", "uuid"):
+                if low in COMMON:
+                    notes.append(f"{WHAT[cat]} is a common default word, so it was kept "
+                                 "(it identifies no one).")
+                    seen.add(low)
+                    continue
+                if low in WORDS or (len(v) == 1 and v.isalnum()):
+                    notes.append(f"{WHAT[cat]} is a single letter or digit or an everyday word, "
+                                 "so it wasn't replaced (replacing it everywhere would wreck "
+                                 "the text and still give it away)"
+                                 + (", except in the paths of home folders and drives" if cat == "user" else "")
+                                 + ". Check the report for it yourself.")
+                    seen.add(low)
+                    continue
+            seen.add(low)
+            if cat in ("ssid", "vpn", "bt"):
+                count[cat] = count.get(cat, 0) + 1
+                tag = {"ssid": "<ssid%d>", "vpn": "<vpn%d>", "bt": "<bt%d>"}[cat] % count[cat]
+            elif cat == "id":
+                tag = "<machine-id>"
+            elif cat == "uuid" or UUID.fullmatch(v):
+                tag = "<uuid>"
+            else:
+                tag = "<%s>" % cat
+            # Long random-looking values (serials, IDs) are replaced wherever
+            # they appear, and so are names in scripts that don't put spaces
+            # between words. Other names only as whole words, so "Maxi"
+            # doesn't eat "maximum"; - and _ separate words, except next to
+            # names of 3 characters, numbers and everyday words with a symbol
+            # ("max-width", "2026-12-22", "home!"). Very short values only
+            # where they stand alone.
+            words = [fold(w) for w in WORD_RX.findall(v)]
+            if len(v) >= 8 if cat in ("serial", "id", "uuid") else NO_SPACES.search(v) and len(v) > 1:
+                mode = "substring"
+            elif len(v) < 3:
+                mode = "alone"
+                notes.append(f"{WHAT[cat]} is very short (under 3 characters): it was "
+                             "replaced only where it stands alone. Check the report for it yourself.")
+            elif (cat in ("serial", "id", "uuid") or len("".join(words)) < 4 or "".join(words).isdigit()
+                  or len(words) == 1 and words[0] in COMMON | WORDS):
+                mode = "word"
+                if cat not in ("serial", "id", "uuid"):
+                    notes.append(f"{WHAT[cat]} is short, a number or an everyday word with a symbol: it was "
+                                 "kept where - or _ joins it to other text. Check the report for it yourself.")
+            else:
+                mode = "name"
+            plan.append((v, tag, mode))
+    plan.sort(key=lambda p: -len(p[0]))
+    return plan, list(dict.fromkeys(notes))
+
+
+# A very short value counts only between spaces, quotes or punctuation like
+# "=" and ":" (not next to letters, digits, dots, dashes or slashes).
+NOT_ALONE = r"""[^\s'"`=:,;()\[\]{}<>|]"""
+
+# Letters and digits, with the accents that follow a letter in decomposed text.
+WORD = r"(?:[^\W_]|[\u0300-\u036f\u3099\u309a])+"
+WORD_RX = re.compile(WORD)
+NEXT_WORD = re.compile(r"((?:[^\w\n]|_){1,3})(%s)" % WORD)
+ID_TAGS = {"<machine-id>", "<serial>", "<uuid>", "<mac>"}
+TAG_NAMES = {"user", "name", "host", "mac", "serial", "uuid", "label", "email", "removed"}
+
+
+def fold(s):
+    """S without case and accents: how names are compared."""
+    if s.isascii():
+        return s.lower()
+    s = "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
+    return s.casefold().translate({0x142: "l", 0xf8: "o", 0x111: "d"})
+
+
+def spelled(v, dash="-"):
+    """A pattern for V in composed or decomposed Unicode, spaces written as _ or - too."""
+    out = []
+    for c in unicodedata.normalize("NFC", v):
+        d = unicodedata.normalize("NFD", c)
+        if c == " ":
+            out.append("[ _-]")
+        elif c == "-":
+            out.append(dash)
+        elif d != c:
+            out.append("(?:%s|%s)" % (re.escape(c), re.escape(d)))
+        else:
+            out.append(re.escape(c))
+    return "".join(out)
+
+
+class Known:
+    """Finds the known personal values. Names are compared word by word, so
+    it doesn't matter what joins the words (space - _ . / @) or what's around
+    them; the rest (IDs, very short names...) by one pattern."""
+
+    def __init__(self, plan):
+        self.names = {}
+        self.tags = []
+        parts, late = [], []
+        for v, tag, mode in plan:
+            if mode == "name":
+                for form in {v, re.sub("['’`]", "", v)}:
+                    words = [fold(w) for w in WORD_RX.findall(form)]
+                    # Names made of everyday words only: stricter, or "home
+                    # office" would eat "at home (office..."
+                    plain = all(w in WORDS or w in COMMON or w.isdigit() for w in words)
+                    self.add(words, 1 if plain else 3, tag)
+                    joined = "".join(words)
+                    if len(words) > 1 and len(joined) >= 6 and joined not in WORDS | COMMON:
+                        late.append((joined, tag))
+                continue
+            if mode == "substring":
+                part = "(%s)" % spelled(v, "[-_]?" if tag == "<uuid>" else "[-_]")
+            elif mode == "word":
+                part = r"(?<![\w-])(%s)(?![\w-])" % spelled(v)
+            else:
+                part = r"(?<!%s)(%s)(?!%s)" % (NOT_ALONE, spelled(v), NOT_ALONE)
+            parts.append(part)
+            self.tags.append(tag)
+        # "John Doe" as "johndoe": after the user name, which may be the same.
+        for joined, tag in late:
+            self.add([joined], 1, tag)
+        self.rx = re.compile("|".join(parts), re.IGNORECASE) if parts else None
+        for forms in self.names.values():
+            forms.sort(key=lambda f: -sum(map(len, f[0])))
+
+    def add(self, words, gap, tag):
+        self.names.setdefault(words[0], []).append((words[1:], gap, tag))
+
+    def tag(self, m):
+        s, a, b = m.string, m.start(), m.end()
+        if s[a - 1:a] == "<" and s[b:b + 1] == ">" and m.group(0) in TAG_NAMES:
+            return None  # a tag written by an earlier step
+        return self.tags[m.lastindex - 1]
+
+    def match(self, s, word, pos):
+        """(end, tag) of the longest name that starts with WORD, which ends at POS."""
+        for rest, gap, tag in self.names.get(word, ()):
+            end = pos
+            for w in rest:
+                m = NEXT_WORD.match(s, end)
+                if not m or len(m.group(1)) > gap or fold(m.group(2)) != w:
+                    break
+                end = m.end()
+            else:
+                return end, tag
+        return None
+
+    def apply(self, view):
+        view.replace(self.spans(view.s))
+        if self.rx:
+            view.sub(self.rx, self.tag)
+
+    def spans(self, s):
+        out, done = [], 0
+        for m in WORD_RX.finditer(s) if self.names else ():
+            a, b = m.span()
+            if a < done:
+                continue
+            word = fold(m.group(0))
+            hit = self.match(s, word, b)
+            if not hit and s[a - 1:a] == "\\" and word[:1] in tuple("abefnrtv"):
+                a += 1  # "\nmax" in escaped text: the n isn't part of the name
+                hit = self.match(s, word[1:], b)
+            if not hit or (s[a - 1:a] == "<" and s[b:b + 1] == ">" and m.group(0) in TAG_NAMES):
+                continue
+            done = hit[0]
+            out.append((a, done, hit[1]))
+        return out
+
+
+# Escaped characters: %2F (also %252F), \x2d, \055, \u00e9.
+ESCAPED_BYTE = r"(?:%(?:25){0,3}[0-9A-Fa-f]{2}|\\{1,4}x[0-9A-Fa-f]{2}|\\{1,4}[0-3][0-7]{2})"
+ESCAPED = re.compile(r"%s+|(?:\\{1,4}u[0-9A-Fa-f]{4})+" % ESCAPED_BYTE)
+ESCAPED_ONE = re.compile(ESCAPED_BYTE + r"|\\{1,4}u[0-9A-Fa-f]{4}")
+
+
+def unescape(run):
+    """[(character, how it was written)] for a run of escapes. What isn't
+    printable text stays as it is, one character at a time."""
+    raws = ESCAPED_ONE.findall(run)
+    if "u" in raws[0]:
+        codes, size = [int(r[-4:], 16) for r in raws], 2
+        data = b"".join(c.to_bytes(2, "big") for c in codes)
+        def length(i):
+            return 2 if 0xd800 <= codes[i] < 0xdc00 else 1
+        coding = "utf-16-be"
+    else:
+        data = bytes(int(r[-2:], 16) if "x" in r or r[0] == "%" else int(r[-3:], 8) for r in raws)
+        size = 1
+        def length(i):
+            b = data[i]
+            return 4 if b >= 0xf0 else 3 if b >= 0xe0 else 2 if b >= 0xc0 else 1
+        coding = "utf-8"
+    out, i = [], 0
+    while i < len(raws):
+        n = length(i)
+        raw = "".join(raws[i:i + n])
+        try:
+            c = data[i * size:(i + n) * size].decode(coding)
+        except UnicodeDecodeError:
+            c = ""
+        if len(c) == 1 and (c.isprintable() or unicodedata.combining(c)):
+            out.append((c, raw))
+        else:
+            n = 1
+            out += [(c, c) for c in raws[i]]
+        i += n
+    return out
+
+
+class View:
+    """The text as the patterns see it. After decode(), escaped characters are
+    seen decoded, but what isn't replaced is written back as it was."""
+
+    def __init__(self, text):
+        self.s = text
+        self.esc = []  # (position in s, how that character was written)
+        self.low = ("", "")  # s and its lower case
+
+    def lines_with(self, hints):
+        """(start, end) of each line that has one of HINTS."""
+        if self.low[0] is not self.s:
+            self.low = (self.s, self.s.replace("\u0130", "i").lower())  # \u0130 would become two
+        low, found = self.low[1], set()
+        for h in hints:
+            i = low.find(h)
+            while i >= 0:
+                end = low.find("\n", i)
+                end = len(low) if end < 0 else end
+                found.add((low.rfind("\n", 0, i) + 1, end))
+                i = low.find(h, end)
+        return sorted(found)
+
+    def decode(self):
+        out, size, pos = [], 0, 0
+        for m in ESCAPED.finditer(self.s):
+            out.append(self.s[pos:m.start()])
+            size += m.start() - pos
+            pos = m.end()
+            for c, raw in unescape(m.group(0)):
+                if raw != c:
+                    self.esc.append((size, raw))
+                out.append(c)
+                size += 1
+        out.append(self.s[pos:])
+        self.s = "".join(out)
+
+    def replace(self, spans):
+        """SPANS: (start, end, new text), in order, not overlapping."""
+        if not spans:
+            return
+        out, pos, shift, esc, i = [], 0, 0, [], 0
+        for a, b, new in spans + [(len(self.s), len(self.s), "")]:
+            while i < len(self.esc) and self.esc[i][0] < a:
+                esc.append((self.esc[i][0] + shift, self.esc[i][1]))
+                i += 1
+            while i < len(self.esc) and self.esc[i][0] < b:
+                i += 1
+            out += (self.s[pos:a], new)
+            shift += len(new) - (b - a)
+            pos = b
+        self.s, self.esc = "".join(out), esc
+
+    def sub(self, rx, tag, hints=()):
+        """Replace the group "x" of each match (or all of it) with TAG: a
+        string, or a function of the match that returns one, (start, end,
+        string), or None to keep the text. With HINTS, look only at the
+        lines that have one of them."""
+        group = "x" if "x" in rx.groupindex else 0
+        spans = []
+        for a, b in self.lines_with(hints) if hints else [(0, len(self.s))]:
+            for m in rx.finditer(self.s, a, b):
+                new = tag(m) if callable(tag) else tag
+                if new is not None:
+                    spans.append(new if isinstance(new, tuple) else (*m.span(group), new))
+        self.replace(spans)
+
+    def text(self):
+        out, pos = [], 0
+        for at, raw in self.esc:
+            out += (self.s[pos:at], raw)
+            pos = at + 1
+        return "".join(out) + self.s[pos:]
+
+
+SHORTENED = "…(line shortened)"
+# Where a cut line may end: after a separator, so no half value (half an
+# address or a name) is left that the patterns below no longer recognise.
+CUT_AFTER = " \t,;()[]{}<>|'\"=&"
+
+
+def shorten_lines(text):
+    out = []
+    for line in text.split("\n"):
+        if len(line) > LINE_MAX:
+            cut = line[:LINE_MAX]
+            line = cut[:max(cut.rfind(c) for c in CUT_AFTER) + 1] + SHORTENED
+        out.append(line)
+    return "\n".join(out)
+
+
+# Every pattern below has bounded repeats, or starts only at something it then
+# uses up, so its time stays linear in the length of the text.
+#
+# Colour codes are deleted, also when written as text (\x1b[31m, #033[31m,
+# ^[[31m): the letter at their end would stick to the word after them.
+ANSI = re.compile(r"(?:\x1b|\\{1,2}x1[bB]|\\{1,2}033|\\{1,2}u001[bB]|\\e|#033|\^\[)\[[0-9;?]{0,64}[ -/]{0,8}[@-~]"
+                  r"|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)")
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+# --- Secrets ---
+# A quoted value, up to its closing quote (one followed by a separator: in
+# 'it's' the second one isn't). \" as the quote: JSON inside a string.
+QUOTE_END = r"(?=[\s,;)}\]&\\]|$)"
+QUOTED = (r"\"(?:[^\"\\\n]|\\.){0,4096}\"%s|'(?:[^'\\\n]|\\.){0,4096}'%s"
+          r"|(?P<q>\\{1,3}[\"'])[^\n]*?(?<!\\)(?P=q)%s" % ((QUOTE_END,) * 3))
+# Between a key and its value: password=X, "password": "X", ['password'] => X
+# (but not the :: of a C++ name, or a unit's name before its message).
+PLAIN = (r"(?!(?:is|and|are|cannot|can't|options?|requires?|must|needs?|may|was|only|not|or|with|to|for|in|has"
+         r"|argument|parameter)\b)")
+SEP = (r"(?<!\.service)(?<!\.socket)(?<!\.target)(?<!\.path)[\"'\\\]]{0,4}[ \t]{0,40}"
+       r"(?:=>|(?<=[ \t])->|:=|==?(?![=>])|:(?!:|//|=))[ \t]{0,40}(?=\S)(?!<removed>|…)")
+# Messages, not values: "passwd: password updated successfully", and the
+# system's own error messages ("Permission denied").
+MESSAGE = (r"(?!(?:" + "|".join(re.escape(os.strerror(n)) for n in errno.errorcode) +
+           r"|no such [\w ]{1,40}|window not found|operation [\w ]{1,40}|time(?:d )?out[\w ]{0,20}|connection [\w ]{1,20}|not (?:found|supported|set)"
+           r"|authentication (?:failure|failed|token [\w ]{1,40})|password (?:updated|changed|unchanged)[\w ]{0,20}"
+           r"|passwords do not match)[ \t]*(?:[.,;)]|$))")
+PASS_KEY = (r"(?:(?<!/etc/)(?<!ch)(?<!\bg)passw(?:or)?d(?!-store)|passphrase|passcode"
+            r"|(?<!org\.freedesktop\.)(?<!portal\.)(?<!lib)secret(?!-?service|-tool)"
+            r"|(?<![a-z])(?<!eap-)(?:pwd|psk)(?![a-z])"
+            r"|(?:encryption|security|wi-?fi|wep|wpa[23]?|network|recovery|luks|crypt)[ _.-]?key"
+            r"|(?:(?<![a-z])(?<!render[ _-])|(?<![a-z])(?:db|user|my|root|admin|smtp|mail|http|ssh|ftp))pass(?![a-z]))")
+KEY_NAME = (r"(?:api|access|private|pre-?shared|shared|secret|encryption|security|wi-?fi|wep|wpa[23]?|network"
+            r"|recovery|licen[cs]e|product|activation|signing|master|session|client|host|ssh|luks|crypt)[ _.-]?key")
+TOKEN_KEY = (r"(?:token|%s|(?<!syn)cookie|bearer|credential|sess(?:ion)?[_-]?id|session(?=[\"' \t]{0,8}[:=])"
+             r"|(?<![a-z])(?:o?auth(?!_sock)|authorization|sig|signature)(?![a-z]))" % KEY_NAME)
+# Not a token: yes, 3, or the first of several plain words ("token: unknown
+# device").
+WORDY = (r"(?!(?:true|false|yes|no|null|none|\d{1,3})(?![\w.-]))"
+         r"(?!(?<=[ \t])(?-i:[A-Z]?[a-z']+)[ \t]+[(\"'%]?[a-z]{2})")
+# A bare word after "password" counts as one only if it looks like it: letters
+# and digits mixed, a symbol, or 4 digits and more ("password hunter2", not
+# "password authentication failed").
+MIXED = (r"(?!sha\d|md5|wpa\d|pam_|0x|\d+(?:st|nd|rd|th)\b)"
+         r"(?=\S{0,64}(?:[A-Za-z]\S{0,64}\d|\d\S{0,64}[A-Za-z]|[@!#$%^&*+]\S|\d{4}))[^\s(]\S{4,}")
+# What follows "password is" in a message.
+STATE = (r"(?!(?:not|too|being|already|about|no|never|longer)\b|(?:in)?(?:correct|valid)\b(?![ \t]+\S+[ \t]+\S)"
+         r"|(?:wrong|required|needed|missing|empty|blank|set|unset|expired|weak|locked|stored|hidden|unknown|ok|the|a"
+         r"|typed|provided|entered|used|asked|prompted|disabled|enabled|changed|optional|accepted|rejected|incorrect|invalid)\b"
+         r"(?=[ \t]*(?:[.,;:!)]|$)|[ \t]+(?:for|to|by|in|and|or|on|as|than|because|yet|when|if|but|at|same)\b))")
+
+BEGIN_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
+END_KEY = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
+KEY_LINE = re.compile(r"(?:^|[\s:>|])[A-Za-z0-9+/]{16,}={0,2}[\"',]?[ \t]*$")
+
+# Each with the words (in lower case) one of which is in every line it matches:
+# searching those first is many times faster.
+PASS_HINTS = ("pass", "secret", "psk", "pwd", "key")
+TOKEN_HINTS = ("token", "key", "cookie", "bearer", "credential", "sess", "auth", "sig")
+SECRETS = [(hints, re.compile(p)) for hints, p in (
+    # Headers: Authorization: Bearer X, Cookie: a=b; c=d
+    (("authorization",),
+     r"(?i)\b(?:proxy-)?authorization[\"']?[ \t]{0,40}[:=][ \t]{0,40}(?!<removed>)"
+     r"(?P<x>digest[ \t][^\n]+|(?:[\w-]{1,32}[ \t]+)?[^\s\"'<>]+)"),
+    (("cookie",),
+     r"(?i)\b(?:set-)?cookie[ \t]{0,40}:[ \t]{0,40}(?!<removed>)(?P<x>\S[^\n]*)"),
+    (("bearer",),
+     r"(?i)\bbearer[ \t]{1,40}(?!<removed>)(?P<x>[\w.~+/=-]+)"),
+    (("magic-cookie",),
+     r"(?i)MAGIC-COOKIE-1[ \t]{1,40}(?P<x>[0-9a-f]{16,})"),
+    # What was run with sudo: the arguments can hold anything.
+    (("command=",),
+     r"(?<![^\s\"'(\[])COMMAND=[^\s<]\S*[ \t]+(?!<removed>$)(?P<x>\S[^\n]*)"),
+    # https://user:p@ss@host, then passwords with / ? or # in them (a port
+    # after the colon is no password: https://host:8080/@name).
+    (("://",),
+     r"://(?!<removed>)(?P<x>[^\s/?#<>\"']{1,1024})@"),
+    (("://",),
+     r"://(?!<removed>)(?P<x>[^\s/:@<>\"']{1,128}:(?!\d{1,5}(?:[/?#]|$))[^\s<>\"']{1,256})@"),
+    # In a web address the value ends at the next &.
+    (("?", "&", "#"),
+     r"(?i)[?&#](?:[\w.-]{0,64}(?:%s|%s)[\w.-]{0,64}|key|code|x-amz-[\w-]{1,32})=(?!<removed>)"
+     r"(?P<x>[^&\s#\"'<>]+)"
+     % (PASS_KEY, TOKEN_KEY)),
+    # On a command line, up to the next option: --password X, --api-key X
+    (("-",),
+     r"(?im)(?<![\w-])--?(?!no-)[\w-]{0,40}?(?:passw(?:or)?d|passphrase|pass|psk|pwd|secret)[ \t]+"
+     r"(?!--[a-z]|<removed>)" + PLAIN +
+     r"(?P<x>%s|[^\s][^\n]*?(?=[ \t]+--?[A-Za-z]|$))" % QUOTED),
+    (("-",),
+     r"(?im)(?<![\w-])--?(?!no-)[\w-]{0,40}?(?:token|key|credentials?|auth|cookie)[ \t]+(?!--[a-z]|<removed>)" + PLAIN +
+     r"(?P<x>%s|\S+)" % QUOTED),
+    ((" -p",),
+     r"\b(?:mysql\w{0,16}|mariadb[\w-]{0,16}|sshpass|7z[ar]?|rar|unrar|mongo\w{0,8}|(?:docker|podman) login)\b"
+     r"[^\n]{0,200}?[ \t]-p[ \t]?(?!<removed>|[ \t])(?P<x>\"[^\"\n]*\"|'[^'\n]*'|[^\s]+)"),
+    (("curl",),
+     r"\bcurl\b[^\n]{0,200}?[ \t](?:-u|--user)[ \t]?(?!<removed>|[ \t])(?P<x>\"[^\"\n]*\"|'[^'\n]*'|[^\s]+)"),
+    ((".p", ".wep", "password"),
+     r"(?i)\.(?:psk|wep-key\d?|(?:[\w-]{1,32}-)?password|private-key)[ \t]{1,40}"
+     r"(?!<removed>|[:=])(?P<x>\"[^\"\n]*\"|'[^'\n]*'|\S+)"),
+    (("password", "wep-key"),
+     r"(?i)\b(?:nmcli|connect|hotspot|login|machine)\b[^\n]{0,200}?[ \t](?:password|wep-key)[ \t]{1,40}(?!<removed>|[:=])"
+     r"(?!authentication\b|required\b|failed\b|is\b|for\b|incorrect\b|prompt\b)(?P<x>\"[^\"\n]*\"|'[^'\n]*'|\S+)"),
+    # key=value. A password may have anything in it: everything after it goes,
+    # unless it's in quotes. Tokens have no spaces.
+    (PASS_HINTS,
+     r"(?im)(?<!using )%s[\w.-]{0,64}(?:[ \t]for[ \t][^\n:=]{1,64}|[ \t]\([^)\n]{1,64}\))?%s%s"
+     r"(?<!(?-i:PWD)=(?=[/~]))(?P<x>%s|[^\n]+)" % (PASS_KEY, SEP, MESSAGE, QUOTED)),
+    (TOKEN_HINTS,
+     r"(?im)%s[\w.-]{0,64}%s%s%s"
+     r"(?P<x>%s|[^\s\"'<>]{0,4096}[^\s\"'<>,;)\]}&])" % (TOKEN_KEY, SEP, MESSAGE, WORDY, QUOTED)),
+    (("<",),
+     r"(?i)<(?:[\w-]{0,32}(?:passw(?:or)?d|passphrase|psk|secret|token))>(?!<)(?P<x>[^<\n]+)"),
+    # In a sentence: "password is X", "passwd X", "api key X"
+    ((" is", "\tis", " was", "\twas"),
+     r"(?im)(?:passw(?:or)?d|passphrase|passcode|psk|\bsecret|%s)[ \t]+(?:is|was)[ \t]*:?[ \t]+"
+     r"(?:now[ \t]+)?+%s(?!<removed>)(?P<x>\S[^\n]*)"
+     % (KEY_NAME, STATE)),
+    (("passwd",),
+     r"(?i)(?<![\w./-])passwd[ \t]+(?!<|[-:=(\[]|(?:file|entry|entries|database|db|command|for|is|was|in|and|or|has|not"
+     r"|failed|does|exited|backend|program|returned|process|to|on|from|error|line|field)\b)(?P<x>\S+)"),
+    (("password", "passphrase", "psk", "secret", "key"),
+     r"(?im)(?<![\w./-])(?:password|passphrase|psk|secret|%s)[ \t]+(?:to[ \t]+)?(?!<)"
+     r"(?P<x>%s|%s)" % (KEY_NAME, QUOTED, MIXED)),
+    (("token",),
+     r"(?i)(?<!expected )(?<![\w./-])token[ \t]+(?:is[ \t]+)?(?!<)(?=\S{8})"
+     r"(?P<x>(?=\S{0,64}[a-z])(?=\S{0,64}\d)[\w.~+/=-]{8,})"),
+    # Tokens known by their shape.
+    (("webhooks",),
+     r"(?i)discord(?:app)?\.com/api/(?:v\d{1,3}/)?webhooks/(?!<)(?P<x>[^\s\"'<>]+)"),
+    (("hooks.slack",),
+     r"hooks\.slack\.com/(?:services|workflows)/(?!<)(?P<x>[^\s\"'<>]+)"),
+    ((),
+     r"(?<![A-Za-z0-9])(?P<x>gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|gl(?:pat|ptt|rt|dt|ft|cbt|soat|agent|imt)-[\w-]{16,}"
+     r"|xox[a-z]-[\w-]{8,}|xapp-[\w-]{16,}|sk-(?=[\w-]{0,64}\d)[\w-]{16,}"
+     r"|\$(?:[1567y]|2[abxy]|gy|argon2\w{1,2})\$[\w./,=$+-]{8,}|[spr]k_(?:live|test)_\w{8,}|AIza[\w-]{30,}"
+     r"|ya29\.[\w-]{16,}|npm_[A-Za-z0-9]{30,}|pypi-[\w-]{30,}|hf_[A-Za-z0-9]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}"
+     r"|eyJ[\w-]{5,}\.[\w-]{5,}(?:\.[\w-]*)?|[MNO][\w-]{22,27}\.[\w-]{6}\.[\w-]{27,}|\d{8,10}:AA[\w-]{33})"),
+)]
+
+# --- Names in paths and unit names, whatever they are ---
+# These two spellings of a character are one: "-" separates parts of a unit's
+# name, "\x2d" is a dash inside one.
+PART = r"(?:\\{1,4}x[0-9A-Fa-f]{2}|[^-\s\\/<>\"'])"
+UNIT_END = r"\.(?:auto)?mount\b"
+OTHER_HOME = re.compile(r"(?i)/home/(?!<)(?P<x>[^/\s'\"<>:;,()|\[\]]+)")
+HOME_UNIT = re.compile(r"(?<![A-Za-z0-9])home-(?P<x>%s{1,255}?)(?=(?:-[^\s/]{0,255})?%s)" % (PART, UNIT_END))
+WINE_HOME = re.compile(r"(?i)(?:[a-z]:|drive_[a-z])[\\/]{1,4}users[\\/]{1,4}(?!steamuser\b|public\b|<)(?P<x>[^\\/\s'\"<>:;,]+)")
+SESSION_UNIT = re.compile(r"(?<![A-Za-z0-9])session-(?!c?\d+\.)(?P<x>[^\s/<>]{1,128}?)(?=\.scope\b)")
+MEDIA_USER = re.compile(r"/(?:run/media|media)/(?!<)(?P<x>[^/\s'\"<>]+)(?=/)")
+MEDIA_UNIT = re.compile(r"(?<![A-Za-z0-9])(?:run-)?media-(?P<x>%s{1,255}-[^\s/<>\"']{1,255}?)(?=%s)" % (PART, UNIT_END))
+BY_LABEL = re.compile(r"(?:by(?:-|\\{1,4}x2d)(?:part)?label[/-]|(?<![A-Za-z])(?:PART)?LABEL(?:_ENC)?=[\"']?)(?!<)"
+                      r"(?P<x>(?:\\{1,4}x[0-9A-Fa-f]{2}|(?!\.(?:device|service|swap|mount)\b)[^\s/\\\"'<>,;)]){1,255})")
+EMAIL = re.compile(r"[\w.+%-]{1,64}@(?!\dx\.)[\w-]{1,63}(?:\.[\w-]{1,63}){0,8}\.(xn--[\w-]{1,59}|[^\W\d_]{2,24})\b")
+UNIT_SUFFIXES = {"service", "socket", "target", "mount", "slice", "scope", "timer",
+                 "path", "device", "swap", "automount"}
+
+# --- Serial numbers, IDs and addresses ---
+SERIAL_FIELD = re.compile(
+    r"(?i)\b(?:serial(?:[ _]?(?:number|no))?|ID_SERIAL(?:_SHORT)?|ID_WWN(?:_WITH_EXTENSION)?"
+    r"|ID_(?:PART_TABLE|PART_ENTRY|FS)_UUID(?:_ENC)?)[\"']?[ \t]{0,40}[:=][ \t]{0,40}(?!\d\b)"
+    r"(?P<x>\"[^\"\n]+\"|[^\s\",;]+)")
+SERIAL_WORD = re.compile(r"(?i)(?<![\w/])(?:S/N|SN|serial number|serial no\.?)(?:[ \t]{0,8}[:=#][ \t]{0,40}|[ \t]{1,40})(?:is[ \t]+)?"
+                         r"(?P<x>(?=[\w.-]{0,32}\d)[A-Z0-9][\w.-]{3,64})")
+# Disk names in /dev/disk/by-id, sound devices: usb-MAKER_MODEL_SERIAL-0:0-part1
+HARDWARE = re.compile(r"(?<![A-Za-z0-9])(?:nvme|ata|usb|scsi|mmc|memstick|ieee1394)-(?P<x>[\w.+:#@=-]{6,255})")
+HARDWARE_END = re.compile(r"(?:\.[a-z][\w.-]*|\.)?$")
+HARDWARE_PART = re.compile(r"(?:_\d{1,3})?(?:-\d{1,3}:\d{1,3}|-\d\d)?(?:-part\d{1,3})?$")
+WWN = re.compile(r"(?i)(?<![a-z0-9])(?:wwn-0x[0-9a-f]+|eui\.[0-9a-f]{8,}|naa\.[0-9a-f]{8,})")
+# Also longer runs: the firewall logs two addresses and a type as one.
+MAC = re.compile(r"(?<![0-9A-Za-z:])[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4,30}(?![0-9A-Za-z:])")
+MAC_UNDERSCORE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5}(?![0-9A-Fa-f])")
+MAC_NAME = re.compile(r"(?i)(?<![a-z0-9])(?:en|wl|ww)x(?P<x>[0-9a-f]{12})(?![0-9a-z])")
+UUID = re.compile(r"(?i)(?<![0-9a-z])[0-9a-f]{8}([-_])[0-9a-f]{4}\1[0-9a-f]{4}\1[0-9a-f]{4}\1[0-9a-f]{12}(?![0-9a-z])")
+# Shorter disk IDs (FAT 9A1B-2C3D, NTFS, MBR), only where one is expected.
+SHORT_UUID = re.compile(r"(?i)(?:by-(?:part)?uuid[/-]|uuid(?:_enc|_sub)?[\"']?[ \t]{0,8}[:=][ \t]{0,8}[\"']?)"
+                        r"(?P<x>[0-9a-f]{4}[0-9a-f-]{4,60})(?![0-9a-z])")
+LUKS_UUID = re.compile(r"(?i)LUKS[12]?-(?P<x>[0-9a-f]{32})(?![0-9a-z])")
+LVM_UUID = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{6}(?:-[A-Za-z0-9]{4}){5}-[A-Za-z0-9]{6}(?![A-Za-z0-9])"
+                      r"|(?<=LVM-)[A-Za-z0-9]{32,64}")
+STEAM_ID = re.compile(r"(?<!\d)7656119\d{10}(?!\d)|\[U:1:\d+\]|\bSTEAM_\d:\d:\d+|(?<=userdata/)\d{4,}")
+# Hex digits, colons and dots (::ffff:192.0.2.1); at most 45 characters, the
+# longest IPv6 address. Checked by ipaddress below.
+IPV6 = re.compile(r"(?<![0-9A-Za-z:.])[0-9A-Fa-f:.]{2,45}(?:%[\w-]{1,32})?(?![0-9A-Za-z:]|\.\w)")
+IPV4 = re.compile(r"(?<![0-9A-Za-z.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![0-9A-Za-z]|\.\d)")
+# ip-198-51-100-26, 198-51-100-26.provider.example
+IPV4_DASHED = re.compile(r"(?i)(?:(?<=ip[-_])(?<![a-z0-9]ip[-_])\d{1,3}([-_])\d{1,3}\1\d{1,3}\1\d{1,3}(?![0-9a-z])"
+                         r"|(?<![\w-])\d{1,3}(?:-\d{1,3}){3}(?=\.[a-z][\w-]{0,62}\.[a-z]))")
+# Outside the package list (not filtered for addresses), the only dotted
+# quads kept as versions are the ones in that list and those that follow
+# "version:" or "version =", as in vulkaninfo's "conformanceVersion = 1.3.8.0".
+# Another "mesa 1.2.3.4-1" can't be told from "gw 192.168.1.1-1", so it shows
+# <ip>.
+VERSION_BEFORE = re.compile(r"(?i)version[ \t]*[:=][ \t]*$")
+SSID_FIELD = re.compile(r"(?im)\bssid(?:[ \t]{0,40}[:=][ \t]{0,40}|[ \t]{1,40})(?!<)"
+                        r"(?P<x>'[^\n]{0,200}?'(?=[\s,;.:)\]]|$)|\"[^\n]{0,200}?\"(?=[\s,;.:)\]}]|$)"
+                        r"|(?<=[:=\s])[^\s'\"<,;)]+(?:[ \t]+(?![\w-]+[=:])[A-Z0-9][^\s,;)=]*)*)")
+
+
+def drop_keys(text):
+    """Remove private key blocks: from BEGIN to END, or the lines that look
+    like one when the other end is missing (a log that was cut)."""
+    if "PRIVATE KEY" not in text:
+        return text
+    lines, out, i = text.split("\n"), [], 0
+    ends = [n for n, line in enumerate(lines) if END_KEY.search(line)]
+    while i < len(lines):
+        begin = BEGIN_KEY.search(lines[i])
+        if not begin:
+            end = END_KEY.search(lines[i])
+            if end:
+                while out and KEY_LINE.search(out[-1]):
+                    out.pop()
+                out.append("<removed>" + lines[i][end.end():])
+            else:
+                out.append(lines[i])
+            i += 1
+            continue
+        while ends and ends[0] < i:
+            ends.pop(0)
+        if ends and ends[0] - i <= 400:
+            last = ends[0]
+            tail = lines[last][END_KEY.search(lines[last]).end():]
+        else:
+            last, tail = i, ""
+            while last + 1 < len(lines) and KEY_LINE.search(lines[last + 1]):
+                last += 1
+        out.append(lines[i][:begin.start()] + "<removed>" + tail)
+        i = last + 1
+    return "\n".join(out)
+
+
+def hardware(m):
+    """Where the serial number is in MAKER_MODEL_SERIAL-0:0-part1.device"""
+    name = m.group("x")
+    name = name[:HARDWARE_END.search(name).start()]
+    name = name[:HARDWARE_PART.search(name).start()]
+    at = name.rfind("_") + 1
+    if at == 0 or len(name) - at < 6 or not re.search(r"\d", name[at:]):
+        return None
+    return m.start("x") + at, m.start("x") + len(name), "<serial>"
+
+
+class Paths:
+    """Home folders and the places removable drives are mounted."""
+
+    def __init__(self, homes, labels):
+        self.homes, self.units = [], []
+        for h in sorted({h.rstrip("/") for h in homes if h and h.rstrip("/")}, key=len, reverse=True):
+            if h in ("/root", "/home"):
+                continue
+            self.homes.append(re.compile("(?i)" + spelled(h) + r"(?![\w.-])"))
+            self.units.append(re.compile(r"(?i)(?<![A-Za-z0-9])%s(?P<x>%s)(?=(?:-[^\s/]{0,255})?%s)" % (
+                "".join(spelled(p) + "-" for p in h.split("/")[1:-1]), spelled(h.split("/")[-1]), UNIT_END)))
+        # A label may have spaces: known ones first, then everything up to the
+        # next / or, without one, one word and any words in capitals after it.
+        known = [spelled(v) + r"(?![\w-])" for v in sorted(set(labels), key=len, reverse=True) if v]
+        self.media = re.compile(r"/(?:run/media|media)/[^/\s]+/(?!<)(?P<x>%s)" % "|".join(
+            known + [r"[^/\s'\"<>]+(?:(?:[ ][^\s/'\"<>]+){1,4}(?=/)|(?:[ ](?=[A-Z0-9])[A-Z0-9_-]+(?![\w.]))*)"]))
+
+    def apply(self, view):
+        for rx in self.homes:
+            view.sub(rx, "~")
+        view.sub(OTHER_HOME, "<user>", ("/home/",))
+        view.sub(WINE_HOME, "<user>", ("users",))
+        for rx in self.units + [HOME_UNIT, SESSION_UNIT]:
+            view.sub(rx, "<user>", (".mount", ".automount", ".scope"))
+        view.sub(MEDIA_UNIT, "<user>-<label>", ("media-",))
+        view.sub(MEDIA_USER, "<user>", ("media/",))
+        view.sub(self.media, "<label>", ("media/",))
+        view.sub(BY_LABEL, lambda m: None if m.group("x").lower() in COMMON else "<label>", ("label",))
+
+
+def unless_tag(tag):
+    """Replace a value with TAG, unless an earlier step replaced all of it."""
+    return lambda m: None if re.fullmatch(r"[\"']?<[\w-]+>[\"']?", m.group("x")) else tag
+
+
+def scrub(text, ids, names, paths, versions=None):
+    """VERSIONS: dotted quads that are no addresses; None: leave them all."""
+    text = CONTROL.sub(" ", ANSI.sub("", text.replace("\r\n", "\n")))
+    view = View(drop_keys(shorten_lines(text)))
+    # Once as it's written (an escaped space or & is part of a value), then
+    # with the escapes decoded.
+    for decoded in (False, True):
+        if decoded:
+            view.decode()
+            if not view.esc:
+                break
+        for hints, rx in SECRETS:
+            view.sub(rx, "<removed>", hints)
+        paths.apply(view)
+    view.sub(EMAIL, lambda m: None if m.group(1).lower() in UNIT_SUFFIXES else "<email>", ("@",))
+    # Known IDs, then everything with a recognisable form, then names: a name
+    # replaced inside an address or ID would hide the rest of it.
+    ids.apply(view)
+    view.sub(WWN, "<serial>", ("wwn-", "eui.", "naa."))
+    view.sub(UUID, "<uuid>")
+    view.sub(SHORT_UUID, "<uuid>", ("uuid",))
+    view.sub(LUKS_UUID, "<uuid>", ("luks",))
+    view.sub(LVM_UUID, lambda m: "<uuid>" if re.search(r"\d", m.group(0)) else None)
+    view.sub(MAC, "<mac>")
+    view.sub(MAC_UNDERSCORE, "<mac>")
+    view.sub(MAC_NAME, "<mac>", ("enx", "wlx", "wwx"))
+    view.sub(HARDWARE, hardware, ("nvme-", "ata-", "usb-", "scsi-", "mmc-", "memstick-", "ieee1394-"))
+    view.sub(SERIAL_FIELD, unless_tag("<serial>"), ("serial", "id_"))
+    view.sub(SERIAL_WORD, "<serial>", ("s/n", "sn", "serial"))
+    view.sub(STEAM_ID, "<steam-id>", ("7656119", "[u:1:", "steam_", "userdata/"))
+    if versions is not None:
+        view.sub(IPV6, v6)
+        view.sub(IPV4, lambda m: None if m.group(0) in versions else v4(m))
+        view.sub(IPV4_DASHED, "<ip>")
+    names.apply(view)
+    view.sub(SSID_FIELD, unless_tag("<ssid>"), ("ssid",))
+    return view.text()
+
+
+def v6(m):
+    s = m.group(0).rstrip(".")
+    if s.endswith(":") and not s.endswith("::"):
+        s = s[:-1]
+    # No digit at all: a C++ name such as "dec::add".
+    if s.count(":") < 2 or not re.search(r"\d", s):
+        return None
+    try:
+        addr = ipaddress.IPv6Address(s.split("%")[0])
+    except ValueError:
+        return None
+    if addr.is_loopback or addr.is_unspecified:
+        return None
+    return m.start(), m.start() + len(s), "<ipv6>"
+
+
+def v4(m):
+    octets = [int(x) for x in m.groups()]
+    if any(o > 255 for o in octets) or octets[0] == 127 or not any(octets):
+        return None
+    before = m.string[max(m.start() - 40, 0):m.start()].rsplit("\n", 1)[-1]
+    if VERSION_BEFORE.search(before):
+        return None
+    return "<ip>"
+
+
+def cap(text, limit):
+    """Shorten the biggest sections (keeping their end: the newest lines) until
+    the report fits."""
+    if len(text.encode()) <= limit:
+        return text
+    parts = re.split(r"(?m)^(?=## )", text)
+    sizes = [len(p.encode()) for p in parts]
+    lo, hi = 0, max(sizes)
+    while lo < hi:  # the largest per-section size that fits
+        mid = (lo + hi + 1) // 2
+        if sum(min(s, mid) for s in sizes) + 200 * len(parts) <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    out = []
+    for p, size in zip(parts, sizes):
+        if size <= lo:
+            out.append(p)
+            continue
+        title, _, body = p.partition("\n")
+        kept = body.encode()[-max(lo - len(title) - 100, 0):].decode(errors="ignore")
+        kept = kept.split("\n", 1)[1] if "\n" in kept else ""
+        out.append("%s\n(shortened to fit: only the last %d KB of %d KB)\n%s" % (
+            title, len(kept.encode()) // 1024, size // 1024, kept))
+    return "".join(out)
+
+
+def main():
+    with open(sys.argv[1], errors="replace") as f:
+        body = f.read()
+    fake = os.environ.get("FELINEOS_REPORT_FAKE")
+    known = load_fake(fake) if fake else gather()
+    plan, notes = clean(known)
+    if fake:
+        notes.insert(0, "DON'T SHARE THIS REPORT: FELINEOS_REPORT_FAKE is set (for tests), so your own names and "
+                        "addresses were NOT looked up and may still be in it.")
+    ids = Known([p for p in plan if p[1] in ID_TAGS])
+    names = Known([p for p in plan if p[1] not in ID_TAGS])
+    paths = Paths(known.get("home", []), known.get("label", []))
+    mark = sys.argv[3]
+    # Split at the section titles (from felineos-report itself, not personal):
+    # [text before, title, text, title, text...]. Only the texts are filtered.
+    # The package list has versions like 1.0.0.87 and no addresses.
+    parts = re.split(r"(?m)^%s (.*)$" % re.escape(mark), body)
+    packages = "".join(p for i, p in enumerate(parts) if i and not i % 2 and parts[i - 1] == "Packages")
+    versions = set(re.findall(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])", packages))
+    body = "".join("## " + p if i % 2 else
+                   scrub(p, ids, names, paths, None if i and parts[i - 1] == "Packages" else versions)
+                   for i, p in enumerate(parts))
+    body = cap(body, CAP - 3000)
+    header = [
+        "# felineOS problem report",
+        "",
+        "READ IT BEFORE YOU SHARE IT. Made by felineos-report on " + sys.argv[2] + ".",
+        "Nothing was uploaded: this text exists only on your PC until you post it.",
+    ]
+    if FAILED:
+        header += ["", "WARNING: some personal details couldn't be looked up, so they may still be in"
+                   " the report:"] + ["- " + n for n in FAILED]
+    header += [
+        "",
+        "Removed automatically, also inside file and unit names and written with escapes such",
+        "as %2F or \\x2d: your user name (<user>), real name (<name>), home folder (~), computer",
+        "name (<host>), machine ID (<machine-id>), Wi-Fi and VPN names (<ssid1>, <vpn1>...),",
+        "Bluetooth device names (<bt1>...), names of USB drives where they are mounted (<label>),",
+        "MAC addresses (<mac>), IP addresses (<ip>, <ipv6>; not 127.x and ::1), email addresses",
+        "(<email>), serial numbers (<serial>), disk IDs (<uuid>), Steam IDs (<steam-id>), and",
+        "secrets (<removed>): what follows a name like \"password=\", \"--token\" or",
+        "\"Authorization:\", logins in web addresses, private keys, well-known kinds of access",
+        "tokens, and the arguments of commands run with sudo. Installer log lines that",
+        "mentioned a password were left out. Lines longer than %d characters were shortened." % LINE_MAX,
+        "",
+        "NOT removed: window titles, file, folder and program names in the logs, names of",
+        "other people and devices, a password or token with nothing around it that says so,",
+        "and anything personal you typed somewhere else. Names that are very short or",
+        "everyday words are only partly removed (listed below if you have one). A version",
+        "number that looks like an IP address may show as <ip>.",
+    ]
+    if notes:
+        header += ["", "Check these yourself:"] + ["- " + n for n in notes]
+    sys.stdout.write("\n".join(header) + "\n\n" + body)
+
+
+main()
+PY
+# Bash may keep a long text like that in /tmp: with no space there it's empty.
+[[ $SCRUB == *"main()"* ]] || fail "The privacy filter couldn't be loaded (is /tmp full?)."
+
+TMP=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/felineos-report.XXXXXX") \
+    || fail "Couldn't make a temporary folder in ${XDG_RUNTIME_DIR:-/tmp} (is it full?)."
+PARTIAL=""   # the report while it's being saved: never leave half of one behind
+trap 'rm -rf -- "$TMP"; [[ -z $PARTIAL ]] || rm -f -- "$PARTIAL"' EXIT
+STAMP=$(date '+%F_%H-%M-%S')
+
+notify -t 4000 "Collecting a problem report" "Gathering versions and logs; this takes a few seconds…"
+# One program writes the file, so its exit status tells if anything is missing.
+collect 2>&1 | cat >"$TMP/raw"
+pipe=("${PIPESTATUS[@]}")
+if (( pipe[0] != 0 || pipe[1] != 0 )); then
+    fail "The logs couldn't all be collected (is ${TMP%/*} full?)."
+fi
+# The filter's lookups stop after 30 s and its patterns are linear, so 60 s
+# is only reached if something is badly wrong.
+timeout -k 5 60 python3 -I -c "$SCRUB" "$TMP/raw" "$(date '+%F %T')" "$MARK" >"$TMP/report"
+rc=$?
+if (( rc != 0 )); then
+    # Never fall back to the unfiltered text.
+    if (( rc == 124 || rc == 137 )); then why="took longer than 60 seconds"; else why="failed"; fi
+    fail "The privacy filter $why, so no report was saved or copied."
+fi
+
+if (( STDOUT )); then
+    cat "$TMP/report"
+    exit
+fi
+
+OUT=$HOME/felineos-report-$STAMP.txt
+# noclobber: never write to a file (or link) that was already there.
+set -o noclobber
+{ : >"$OUT"; } 2>/dev/null || fail "Couldn't create ~/${OUT##*/}."
+set +o noclobber
+PARTIAL=$OUT
+cat "$TMP/report" >>"$OUT" || fail "Couldn't save ~/${OUT##*/} (is the disk full?)."
+PARTIAL=""
+echo "Saved $OUT"
+
+copied="Report saved and copied. Read it before sharing"
+if [[ -z ${WAYLAND_DISPLAY:-} ]] || ! wl-copy --type text/plain <"$OUT" 2>/dev/null; then
+    copied="Report saved (not copied). Read it before sharing"
+fi
+# Wait for a click on the action (notify-send returns when it's closed).
+action=$(notify-send -a felineOS -A open="Open the report" "$copied" "${OUT/#"$HOME"/\~}" 2>/dev/null) || action=""
+if [[ $action == open ]]; then
+    xdg-open "$OUT" >/dev/null 2>&1 &
+    disown
+fi
+exit 0

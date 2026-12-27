@@ -1,0 +1,221 @@
+# felineOS update safety check: every 4 hours, install today's Arch + felineOS
+# packages in a fresh Arch container and check that they still work (a fresh
+# install only, not the upgrade of an older system)
+# (scripts/update-safety-check.sh). The result goes to the update-status
+# pre-release as status.json; felineos-update reads it before updating and
+# warns when it's red.
+#
+#   test     first attempt. Runs third-party packages' install scripts, so it
+#            only gets a read-only token.
+#   confirm  only after a red: a second attempt in a new container, another
+#            mirror first. A red is only published when both find it.
+#   publish  uploads status.json. The only job with write access: no container,
+#            no checkout, it runs nothing from the tested system.
+# Without a clear result (mirror, network or keyring trouble, a red that wasn't
+# confirmed, a job that failed or hung) it publishes "unknown" with the reason,
+# so an old result never stands in for today's. If publishing itself fails, PCs
+# stop trusting the old status.json once it's 9 hours old.
+name: Update safety check
+
+on:
+  schedule:
+    - cron: '17 */4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+# One check at a time; a new one waits for the running one to finish.
+concurrency:
+  group: update-safety
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75   # the script gives up by itself after 60
+    permissions:
+      contents: read
+    container: archlinux:latest
+    outputs:
+      state: ${{ steps.check.outputs.state }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install and test today's updates (attempt 1)
+        id: check
+        shell: bash
+        run: |
+          rc=0
+          bash scripts/update-safety-check.sh 1 "$PWD/status.json" || rc=$?
+          case $rc in
+              0)  state=green ;;
+              20) state=red; echo "::warning::Red on attempt 1, checking again on another mirror" ;;
+              75) state=infra; echo "::warning::Couldn't test (mirror, network or keyring trouble)" ;;
+              *)  state=infra; echo "::error::update-safety-check.sh failed unexpectedly (exit $rc)" ;;
+          esac
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          [[ $state != infra || $rc == 75 ]]
+
+      - if: steps.check.outputs.state == 'green' || steps.check.outputs.state == 'red'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: status-1
+          path: status.json
+          if-no-files-found: error
+          retention-days: 14
+
+  confirm:
+    needs: test
+    if: needs.test.outputs.state == 'red'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75   # the script gives up by itself after 60
+    permissions:
+      contents: read
+    container: archlinux:latest
+    outputs:
+      state: ${{ steps.check.outputs.state }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install and test today's updates again (attempt 2, another mirror)
+        id: check
+        shell: bash
+        run: |
+          rc=0
+          bash scripts/update-safety-check.sh 2 "$PWD/status.json" || rc=$?
+          case $rc in
+              0)  state=green; echo "::warning::Attempt 2 was green: the red of attempt 1 isn't published" ;;
+              20) state=red; echo "::error::Today's updates are broken (confirmed on a second mirror)" ;;
+              75) state=infra; echo "::warning::Couldn't test (mirror, network or keyring trouble)" ;;
+              *)  state=infra; echo "::error::update-safety-check.sh failed unexpectedly (exit $rc)" ;;
+          esac
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          [[ $state != infra || $rc == 75 ]]
+
+      - if: steps.check.outputs.state == 'green' || steps.check.outputs.state == 'red'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: status-2
+          path: status.json
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: [test, confirm]
+    # Always: also when a test job failed, timed out or was skipped.
+    if: always() && github.repository == 'johnyyy4/OS'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20   # publishing retries for up to 18 minutes
+    permissions:
+      contents: write
+    steps:
+      # Green on the first attempt, or red on both. A missing file is handled
+      # below ("unknown").
+      - if: needs.test.outputs.state == 'green' || needs.confirm.outputs.state == 'red'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.test.outputs.state == 'green' && 'status-1' || 'status-2' }}
+          path: status
+
+      - name: Publish status.json
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          TEST_STATE: ${{ needs.test.outputs.state }}
+          CONFIRM_STATE: ${{ needs.confirm.outputs.state }}
+        run: |
+          # The states and the file come from containers that ran third-party
+          # install scripts. The states are only compared with fixed words; the
+          # file must be a small, well-formed result with the state we expect,
+          # and what's published is built anew from its checked fields. Nothing
+          # from it is printed: a log line can be a workflow command.
+          in=status/status.json
+          mkdir -p out
+          out=out/status.json
+          run_url=https://github.com/johnyyy4/OS/actions/runs/$RUN_ID
+          state=unknown bad=0
+          case "$TEST_STATE:$CONFIRM_STATE" in
+              green:*)   state=green ;;
+              red:red)   state=red ;;
+              red:green) reason="one test found a problem, a second one didn't" ;;
+              red:*)     reason="a possible problem couldn't be checked a second time" ;;
+              infra:*)   reason="the test couldn't run (mirror, network or test desktop trouble)" ;;
+              *)         reason="the test didn't finish" ;;
+          esac
+
+          if [[ $state != unknown ]]; then
+              # \A and \z: $ would also match before a newline at the end.
+              if ! { [[ -f $in && ! -L $in ]] && (( $(stat -c %s "$in") <= 16384 )) &&
+                     jq -ces --arg state "$state" --arg run_url "$run_url" '
+                  def check(ok): if ok then . else error("malformed") end;
+                  check(length == 1) | .[0]
+                  | check(type == "object")
+                  | check(keys == ["checked_at", "reason", "run_url", "schema", "state", "tested"])
+                  | check(.schema == 1 and .state == $state)
+                  | check(.checked_at | type == "string"
+                          and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z"))
+                  | (.checked_at | fromdateiso8601) as $time
+                  | check($time > now - 14400 and $time < now + 300)
+                  | check(.reason | type == "string" and length <= 200)
+                  | (.reason | gsub("\\p{C}"; "")) as $reason
+                  | check(if $state == "red" then $reason != "" else $reason == "" end)
+                  | check(.run_url | type == "string")
+                  | check(.tested | type == "object" and length <= 32)
+                  | check(all(.tested | to_entries[];
+                          (.key | test("\\A[a-z0-9][a-z0-9@._+-]{0,63}\\z"))
+                          and (.value | type == "string" and test("\\A[A-Za-z0-9.:+_~-]{1,64}\\z"))))
+                  | {schema: 1, state: $state, checked_at: ($time | todateiso8601),
+                     reason: $reason, run_url: $run_url, tested: .tested}
+                  ' "$in" >"$out" 2>/dev/null; }; then
+                  echo "::error::No usable status.json from the test: publishing \"unknown\""
+                  state=unknown bad=1 reason="the test's result was missing or unreadable"
+              fi
+          fi
+          if [[ $state == unknown ]]; then
+              jq -cn --arg reason "$reason" --arg run_url "$run_url" \
+                  '{schema: 1, state: "unknown", checked_at: (now | floor | todateiso8601),
+                    reason: $reason, run_url: $run_url, tested: {}}' >"$out"
+          fi
+          echo "Publishing: $state${reason:+ ($reason)}"
+
+          # GitHub has bad minutes: try several times, so a confirmed red isn't
+          # lost and an old green doesn't stay online. The release is only
+          # created when gh says there is none, not after any other error.
+          publish() {
+              local try err
+              for try in 1 2 3 4 5 6 7; do
+                  if err=$(timeout -k 5 60 gh release upload update-status "$out" --clobber -R johnyyy4/OS 2>&1); then
+                      return 0
+                  fi
+                  echo "upload failed (try $try): $err"
+                  # (not on the last try: nothing would be uploaded to it)
+                  if [[ $err == *"release not found"* ]] && (( try < 7 )); then
+                      if err=$(timeout -k 5 60 gh release create update-status -R johnyyy4/OS --prerelease --latest=false \
+                          --title "felineOS update safety status" \
+                          --notes "status.json: the latest automatic test of Arch + felineOS updates (.github/workflows/update-safety.yml). Read by felineos-update; not a release." 2>&1); then
+                          sleep 5
+                          continue
+                      fi
+                      echo "creating the release failed: $err"
+                  fi
+                  (( try == 7 )) || sleep $(( try * 15 ))
+              done
+              return 1
+          }
+          if ! publish; then
+              # Better no result (PCs show "unknown") than an old one.
+              echo "::error::Couldn't publish the result: removing the old one"
+              for try in 1 2 3; do
+                  timeout -k 5 30 gh release delete-asset update-status status.json --yes -R johnyyy4/OS && break
+                  (( try == 3 )) || sleep 10
+              done
+              exit 1
+          fi
+          # A broken result is our bug: published as unknown, and shown as failed.
+          exit "$bad"
