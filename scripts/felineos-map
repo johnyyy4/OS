@@ -1,0 +1,1715 @@
+#!/usr/bin/env python3
+"""felineos-map: which part of felineOS uses which, with file and line.
+
+Usage:
+  felineos-map uses X [--all]    everything that depends on X (--all: also who uses those, and so on)
+  felineos-map needs X [--all]   the other way: what X itself uses
+  felineos-map path A B          the shortest way from A to B (A starts ... which reads B)
+  felineos-map check             broken connections
+Options: --text (every line that only mentions X, not just the count), --root DIR (another copy of the
+repo), --db DIR (pacman's folder, default /var/lib/pacman; only `check` reads it).
+
+X is a program, a file or a part of its path (also a state file like last-update), FILE:FUNCTION, a
+systemd unit or a package.
+
+How sure: "sure" is written there literally; "probably" went through a variable, or is a function found
+only by its name; "not sure" is a name with an unknown part (felineos-$x), or a line of code that names X
+in a way this tool doesn't understand: read it. Lines in comments and documents are counted as text.
+`check` ends with 0 if nothing is broken, 1 if something is, 2 if this tool failed. What it isn't sure
+about never makes it fail.
+
+It reads the code on every run and keeps nothing. Not understood (then the plain text search still finds
+the name, as "not sure"):
+  - values only known at run time: arguments a script passes on ($1, sys.argv), names read from a file or
+    from another program (pacman-conf LogFile), dictionaries, what cd does to a relative path
+  - bash: arithmetic, ${x%...} and similar (an unknown part), variables have no scope
+  - Python: methods are matched by name only; classes, imports outside this repo aren't followed
+  - QML and Lua are read by patterns, not by a real parser: commands must be a list or a string at the
+    call; signals, bindings and properties between QML objects aren't followed
+  - CSS, GRUB, syslinux, sysctl, gschema, polkit rules, sudoers: only the paths in them
+  - names of windows, layers and in the log (kitty --class, logger -t)
+  - `check` doesn't look for commands of the developer scripts, the workflows and build.sh, and checks
+    subcommands only for bash programs whose `case $1` refuses unknown ones
+"""
+import ast, bisect, collections, fnmatch, os, re, subprocess, sys, tarfile
+
+SURE, MAYBE, UNSURE = "sure", "probably", "not sure"
+FOLDER = "the whole folder it's in"
+OWN = "felineos-"        # how our programs, units and packages are named
+UNIT = r"\.(?:service|timer|socket|mount|path|target)$"
+BINS = ("/usr/bin/", "/usr/local/bin/", "/usr/sbin/", "/bin/", "/sbin/")
+# This tool's test has broken examples on purpose.
+SKIP = {"scripts/" + os.path.basename(__file__), "scripts/" + os.path.basename(__file__) + "-test"}
+
+# Programs that start another one: the options that take a value, and how many arguments come before it.
+PREFIX = {
+    "sudo": ("-u -g -U -p -C -h -D", 0), "doas": ("-u", 0), "env": ("-u -C", 0), "exec": ("-a", 0), "setsid": ("", 0),
+    "nohup": ("", 0), "timeout": ("-k -s", 1), "systemd-run": ("-p -u -E -t -M", 0), "pkexec": ("--user", 0),
+    "command": ("", 0), "builtin": ("", 0), "nice": ("-n", 0), "ionice": ("-c -n", 0), "stdbuf": ("-i -o -e", 0),
+    "xargs": ("-a -n -I -P -L -d -s -E", 0), "arch-chroot": ("-u", 1), "chroot": ("", 1), "runuser": ("-u -g", 0),
+    "flock": ("-w -E", 1), "systemd-inhibit": ("", 0), "dbus-run-session": ("", 0), "unshare": ("", 0), "time": ("", 0),
+    "watch": ("-n", 0), "gamescope": ("-W -H -w -h -r", 0), "mangohud": ("", 0), "gamemoderun": ("", 0),
+    "kitty": ("--class --title -T -o --override -d --directory --name -c --config", 0),
+}
+BUILTINS = set(""": [ [[ alias bg bind break builtin caller cd command compgen continue declare dirs disown echo enable eval exec exit export
+    false fc fg for getopts hash jobs kill let local logout mapfile popd printf pushd pwd read readarray readonly return
+    select set setopt shift shopt source test times trap true type typeset ulimit umask unalias unset wait . in""".split())
+READS = set("""cat head tail grep sed awk jq stat cut sort uniq diff cmp md5sum sha256sum readlink realpath basename ls
+    find test [ [[ wc tac tr less bsdtar tar base64 file xargs mapfile read""".split())
+WRITES = set("rm mkdir touch tee chmod chown truncate rmdir mktemp unlink sqlite3".split())
+COPIES = {"cp", "mv", "ln", "install", "rsync"}   # the last argument is written, the others are read
+UNIT_VERBS = {"enable": "enables", "reenable": "enables", "preset": "enables", "unmask": "enables", "start": "starts",
+              "restart": "starts", "try-restart": "starts", "reload": "starts", "stop": "stops", "kill": "stops",
+              "disable": "disables", "mask": "disables", "is-active": "asks about", "is-enabled": "asks about",
+              "is-failed": "asks about", "show": "asks about", "status": "asks about", "cat": "asks about",
+              "reset-failed": "asks about"}
+HOMES = {"HOME": "~", "XDG_CONFIG_HOME": "~/.config", "XDG_STATE_HOME": "~/.local/state", "XDG_CACHE_HOME": "~/.cache",
+         "XDG_DATA_HOME": "~/.local/share", "XDG_RUNTIME_DIR": "/run/user/*"}
+
+Edge = collections.namedtuple("Edge", "file line func kind type name sure argv optional")
+Where = collections.namedtuple("Where", "file line func")   # where the code is that's being read
+
+
+class Alts(list):
+    """The possible values of one word (* = an unknown part), and its line."""
+    line = None
+
+
+def product(pieces):
+    out = [""]
+    for alts in pieces:
+        out = [a + b for a in out for b in alts][:24]
+    return [re.sub(r"\*\*+", "*", o) for o in out]
+
+
+# ---------------------------------------------------------------- bash
+
+class Word:
+    def __init__(self, line):
+        self.line, self.parts, self.quoted, self.array = line, [], False, None
+
+    def plain(self):
+        """The word if it's written literally, else None."""
+        return "".join(self.parts) if all(isinstance(p, str) for p in self.parts) else None
+
+
+class Cmd:
+    def __init__(self, line, func):
+        self.line, self.func, self.words, self.redirs, self.heredocs = line, func, [], [], []
+
+
+Var = collections.namedtuple("Var", "name whole default instead")   # instead: ${x:+instead}
+
+
+class Shell:
+    """Splits a bash script into commands, also the ones in $(...), and knows its variables and functions."""
+    KEYWORDS = {"if", "then", "elif", "else", "fi", "do", "done", "while", "until", "!", "time", "coproc"}
+    REDIR = re.compile(r"(?:\{\w+\}|\d+)?(&>>|&>|<<<|<<-|<<|<>|>>|>\||>&|<&|>|<)")
+
+    def __init__(self, text, line=1, parent=None, func=None, preset=None):
+        self.s, self.i, self.base, self.func, self.parent = text, 0, line, func, parent
+        self.lines = [m.start() for m in re.finditer("\n", text)]
+        self.cmds, self.funcs, self.vars, self.cases, self.pending, self.comments = [], {}, {}, [], [], set()
+        self.preset, self.known = {**HOMES, **(preset or {})}, {}
+        self.wrappers = {}   # function that runs its arguments -> (how many it takes first, does it check they exist)
+        self.block(None)
+        for cmd in self.cmds:
+            self.assignments(cmd)
+
+    def line(self):
+        return self.base + bisect.bisect_left(self.lines, self.i)
+
+    def arith(self, depth):
+        while self.i < len(self.s) and depth:
+            c = self.s[self.i]
+            if c == "$":
+                self.dollar(Word(0), True)
+                continue
+            depth += (c == "(") - (c == ")")
+            self.i += 1
+
+    def dollar(self, w, in_quotes=False):
+        s, i = self.s, self.i
+        after = s[i + 1:i + 2]
+        if s.startswith("$((", i):
+            self.i += 3
+            self.arith(2)
+            w.parts.append("*")
+        elif after == "(":
+            self.i += 2
+            self.block(")")
+            w.parts.append("*")
+        elif after == "{":
+            self.parameter(w)
+        elif after == "'" and not in_quotes:
+            m = re.compile(r"\$'((?:\\.|[^'\\])*)'", re.S).match(s, i)
+            w.parts.append(m[1].replace("\\n", "\n").replace("\\t", "\t") if m else "")
+            self.i = m.end() if m else len(s)
+            w.quoted = True
+        elif after == '"' and not in_quotes:
+            self.i += 1
+        elif m := re.compile(r"\$(\w+|[@*#?$!-])").match(s, i):
+            name = m[1] if not m[1][0].isdigit() else m[1][0]
+            w.parts.append(Var(name, name in "@*", None, None))
+            self.i = i + 1 + len(name)
+        else:
+            w.parts.append("$")
+            self.i += 1
+
+    def parameter(self, w):
+        s = self.s
+        m = re.compile(r"\$\{([!#]?)(\w+|[@*#?$!-])").match(s, self.i)
+        if not m:
+            m = re.compile(r"\$\{()(.?)").match(s, self.i)
+        self.i, name, index = m.end(), m[2], None
+        if s[self.i:self.i + 1] == "[":
+            self.i += 1
+            index = Word(0)
+            self.until("]", index)
+        op = re.compile(r":?[-=+?]|[^}]?").match(s, self.i)[0]
+        self.i += len(op)
+        rest = Word(self.line())
+        self.until("}", rest)
+        whole = name in "@*" or (index is not None and index.plain() in ("@", "*"))
+        if m[1] or (op and op[-1] not in "-=+?"):
+            w.parts.append("*")
+        elif op.endswith("+"):
+            w.parts.append(Var(name, False, None, rest))
+        else:
+            w.parts.append(Var(name, whole, rest if op and op[-1] in "-=" else None, None))
+
+    def until(self, close, w):
+        """The inside of "...", ${...} or [...], up to CLOSE."""
+        plain = re.compile(r'[^"\\$`]+' if close == '"' else r"[^\\$`\"'%s]+" % re.escape(close))
+        while self.i < len(self.s):
+            c = self.s[self.i]
+            if c == close:
+                self.i += 1
+                return
+            if m := plain.match(self.s, self.i):
+                w.parts.append(m[0])
+                self.i = m.end()
+            elif c == "\\":
+                nxt = self.s[self.i + 1:self.i + 2]
+                w.parts.append("" if nxt == "\n" else nxt if nxt in '"\\$`' or close != '"' else c + nxt)
+                self.i += 2
+            elif c == "$":
+                self.dollar(w, close == '"')
+            elif c == "`":
+                self.i += 1
+                self.block("`")
+                w.parts.append("*")
+            elif c == '"':
+                self.i += 1
+                self.until('"', w)
+            else:   # ' (inside "${...}" it can be a plain apostrophe: then there's no second one before the })
+                end = self.s.find("'", self.i + 1)
+                stop = self.s.find(close, self.i + 1)
+                if end < 0 or (stop >= 0 and "\n" in self.s[self.i:end] and stop < end):
+                    end = self.i
+                w.parts.append(self.s[self.i + 1:end] if end > self.i else c)
+                self.i = end + 1
+
+    PLAIN = re.compile(r"[^\s;&|<>()'\"\\$`]+")
+
+    def word(self, tick=False):
+        s, w = self.s, Word(self.line())
+        while self.i < len(s):
+            c = s[self.i]
+            if m := self.PLAIN.match(s, self.i):
+                w.parts.append(m[0])
+                self.i = m.end()
+            elif c == "\\":
+                if s[self.i + 1:self.i + 2] != "\n":
+                    w.parts.append(s[self.i + 1:self.i + 2])
+                    w.quoted = True
+                self.i += 2
+            elif c == "'":
+                end = s.find("'", self.i + 1)
+                end = len(s) if end < 0 else end
+                w.parts.append(s[self.i + 1:end])
+                w.quoted, self.i = True, end + 1
+            elif c == '"':
+                w.quoted = True
+                self.i += 1
+                self.until('"', w)
+            elif c == "$":
+                self.dollar(w)
+            elif c == "`" and not tick:
+                self.i += 1
+                self.block("`")
+                w.parts.append("*")
+            elif c == "(" and not w.quoted and re.fullmatch(r"\w+(\[.*\])?\+?=", w.plain() or ""):
+                self.i += 1
+                w.array = []
+                while self.i < len(s) and s[self.i] != ")":
+                    if s[self.i] == "#":
+                        self.comment()
+                    elif s[self.i].isspace():
+                        self.i += 1
+                    else:
+                        at = self.i
+                        w.array.append(self.word())
+                        self.i += self.i == at
+                self.i += 1
+            elif c == "(" and w.parts and isinstance(w.parts[-1], str) and w.parts[-1][-1:] in tuple("?*+@!"):
+                self.i += 1
+                self.arith(1)   # an extended glob: @(a|b)
+                w.parts.append("*")
+            elif c in "<>" and s[self.i + 1:self.i + 2] == "(" and not w.parts:
+                self.i += 2
+                self.block(")")
+                w.parts.append("*")
+            else:
+                break
+        return w
+
+    def comment(self):
+        self.comments.add(self.line())
+        end = self.s.find("\n", self.i)
+        self.i = len(self.s) if end < 0 else end
+
+    def newline(self):
+        self.i += 1
+        while self.pending:
+            cmd, delim, strip = self.pending.pop(0)
+            m = re.compile(r"^%s%s$" % ("\t*" if strip else "", re.escape(delim)), re.M).search(self.s, self.i)
+            cmd.heredocs.append((self.s[self.i:m.start() if m else len(self.s)], self.line()))
+            self.i = min(m.end() + 1, len(self.s)) if m else len(self.s)
+
+    def pattern(self, case):
+        """The part of a `case` branch before the ")"."""
+        patterns = [""]
+        while self.i < len(self.s):
+            c = self.s[self.i]
+            if c == "#" and patterns == [""]:
+                self.comment()
+            elif c == "\n":
+                self.newline()
+            elif c.isspace() or (c == "(" and patterns == [""]):
+                self.i += 1
+            elif patterns == [""] and re.compile(r"esac\b").match(self.s, self.i):
+                return
+            elif c in ")|":
+                self.i += 1
+                if c == ")":
+                    case["arms"].append((patterns, self.i))
+                    return
+                patterns.append("")
+            else:
+                at = self.i
+                w = self.word()
+                patterns[-1] += "".join(p if isinstance(p, str) else "*" for p in w.parts)
+                self.i += self.i == at
+
+    def block(self, end):
+        """Commands up to END: ")", "`" or the end of the text."""
+        s, cases, braces, name, cur = self.s, [], [], None, None
+        while self.i < len(s):
+            c = s[self.i]
+            if c in " \t\r" or s.startswith("\\\n", self.i):
+                self.i += 1 + (c == "\\")
+                continue
+            if c == "#":
+                self.comment()
+                continue
+            if c == "\n":
+                self.newline()
+                cur = None
+                continue
+            if c == end:
+                self.i += 1
+                return
+            if m := re.compile(r";;&|;;|;&").match(s, self.i):
+                self.i, cur = m.end(), None
+                if cases:
+                    self.pattern(cases[-1])
+                continue
+            redir = self.REDIR.match(s, self.i)
+            if redir and not (redir[0] in "<>" and s[redir.end():redir.end() + 1] == "("):
+                if cur is None:
+                    cur = Cmd(self.line(), self.func)
+                    self.cmds.append(cur)
+                self.i = redir.end()
+                while s[self.i:self.i + 1] in (" ", "\t"):
+                    self.i += 1
+                target = self.word(end == "`")
+                if redir[1] in ("<<", "<<-"):
+                    self.pending.append((cur, target.plain() or "", redir[1] == "<<-"))
+                else:
+                    cur.redirs.append((redir[1], target))
+                continue
+            if c in ";&|":
+                self.i, cur = self.i + 1, None
+                continue
+            if c == "(":
+                if cur and len(cur.words) == 1 and (m := re.compile(r"\(\s*\)").match(s, self.i)):
+                    name, self.i = cur.words[0].plain(), m.end()
+                    self.cmds.remove(cur)
+                    cur = None
+                elif s.startswith("((", self.i) and (cur is None or cur.words[0].plain() == "for"):
+                    self.i += 2
+                    self.arith(2)
+                else:
+                    self.i += 1
+                    old, start = self.func, self.line()
+                    self.func = name or old
+                    self.block(")")
+                    if name:
+                        self.funcs[name], name = (start, self.line()), None
+                    self.func, cur = old, None
+                continue
+            if c == ")":
+                self.i, cur = self.i + 1, None
+                continue
+            w = self.word(end == "`")
+            first = None if w.quoted or (cur and cur.words) else w.plain()
+            if first in self.KEYWORDS:
+                continue
+            if first == "{":
+                braces.append((name, self.func, w.line))
+                self.func, name = name or self.func, None
+                continue
+            if first == "}" and braces:
+                was, self.func, start = braces.pop()
+                if was:
+                    self.funcs[was] = (start, w.line)
+                continue
+            if first == "esac":
+                if cases:
+                    cases.pop()["end"] = self.i
+                continue
+            if first == "function":
+                self.i += len(re.compile(r"\s*").match(s, self.i)[0])
+                name = self.word().plain()
+                self.i += len(re.compile(r"\s*(\(\s*\))?").match(s, self.i)[0])
+                continue
+            if first == "case":
+                self.i += len(re.compile(r"\s*").match(s, self.i)[0])
+                case = {"on": self.word(), "func": self.func, "arms": [], "end": len(s)}
+                self.i += len(re.compile(r"\s*in\b").match(s, self.i)[0])
+                cases.append(case)
+                self.cases.append(case)
+                self.pattern(case)
+                continue
+            if cur is None:
+                cur = Cmd(w.line, self.func)
+                self.cmds.append(cur)
+            cur.words.append(w)
+            if first == "[[":   # other rules in there: < and ( are plain characters
+                while self.i < len(s) and not re.compile(r"\]\](?![^\s;&|)])").match(s, self.i):
+                    at = self.i
+                    if not s[at].isspace():
+                        w = self.word()
+                        if w.parts:
+                            cur.words.append(w)
+                    self.i += self.i == at
+                self.i += 2
+
+    @staticmethod
+    def assigned(w):
+        return w.parts and isinstance(w.parts[0], str) and re.match(
+            r"(\w+)(?:(?:\[[^]]*\])?\+?=|\[[^]]*$)", w.parts[0])   # (x[$i]=: the index is a part of its own)
+
+    def assignments(self, cmd):
+        words = cmd.words
+        head = words[0].plain() if words else None
+        if head in ("for", "select") and len(words) > 1:
+            self.vars.setdefault(words[1].plain(), []).append(words[3:] or [])
+        elif head in ("local", "declare", "typeset", "export", "readonly"):
+            words = words[1:]
+        for w in words:
+            if not (m := self.assigned(w)):
+                if words is cmd.words:
+                    break
+                continue
+            value = Word(w.line)
+            value.quoted, value.parts = w.quoted, [w.parts[0][m.end():], *w.parts[1:]]
+            self.vars.setdefault(m[1], []).append(w.array if w.array is not None else value)
+
+    def lookup(self, name):
+        scope = self
+        while scope:
+            if name in scope.vars:
+                return scope.vars[name]
+            scope = scope.parent
+        return None
+
+    def value(self, var):
+        if var.instead:
+            return self.expand(var.instead)
+        if var.name in self.preset:
+            return [self.preset[var.name]]
+        if var.name not in self.known:
+            self.known[var.name] = ["*"]   # (x="$x more" asks for itself)
+            out = [o for v in self.lookup(var.name) or [] for w in (v if isinstance(v, list) else [v]) for o in self.expand(w)]
+            self.known[var.name] = [o for o in dict.fromkeys(out) if o][:24]   # (empty: only until it gets its value)
+        out = self.known[var.name] + (self.expand(var.default) if var.default else [])
+        return [o for o in dict.fromkeys(out) if o] or ["*"]
+
+    def expand(self, w):
+        out = Alts(product([p] if isinstance(p, str) else self.value(p) for p in w.parts))
+        out.line = w.line
+        return out
+
+    def argv(self, words, inside=()):
+        out = []
+        while words and self.assigned(words[0]):
+            words = words[1:]
+        for w in words:
+            var = w.parts[0] if len(w.parts) == 1 and isinstance(w.parts[0], Var) else None
+            values = self.lookup(var.name) if var else None
+            if var and var.whole and var.name in "@*":
+                out.append(Alts(["$@"]))
+            elif var and var.whole and values and var.name not in inside:
+                arrays = [v for v in values if isinstance(v, list)]
+                out += [a for v in arrays for a in self.argv(v, (*inside, var.name))] or [Alts("*")]
+            elif var and var.name.isdigit() and not var.default:
+                out.append(Alts(["$" + var.name]))
+            elif var and not w.quoted and len(self.expand(w)) == 1 and " " in self.expand(w)[0]:
+                out += [Alts([a]) for a in self.expand(w)[0].split()]   # cmd="sudo x"; $cmd
+            else:
+                out.append(self.expand(w))
+            if out and out[-1].line is None:
+                out[-1].line = w.line
+        return out
+
+
+# ---------------------------------------------------------------- Python
+
+class Py:
+    STARTERS = {"run", "Popen", "call", "check_call", "check_output", "system", "popen", "getoutput"}
+    READERS = {"exists", "isfile", "isdir", "islink", "lexists", "stat", "lstat", "listdir", "scandir", "readlink", "glob",
+               "iglob", "getmtime", "realpath", "access", "walk", "read_text", "read_bytes"}
+    WRITERS = {"remove", "unlink", "rename", "replace", "makedirs", "mkdir", "rmdir", "rmtree", "chmod", "chown", "symlink",
+               "write_text", "write_bytes"}
+
+    def __init__(self, tree, base, file, m, func):
+        self.m, self.file, self.base = m, file, base - 1
+        self.env, self.defs, self.imports, self.wrappers = {}, {}, {}, {}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.defs[node.name] = node
+            elif isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        self.env.setdefault(t.id, []).append(node.value)
+        for _ in range(3):   # (a wrapper can call another wrapper)
+            for name, f in self.defs.items():
+                self.find_wrapper(name, f)
+        m.names[file] |= {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)} | {
+            n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.ClassDef, ast.alias))}
+        for name, f in self.defs.items():
+            m.funcs[file].setdefault(name, (f.lineno + self.base, f.end_lineno + self.base))
+        self.done = set()
+        self.visit(tree, func, set(), False)
+
+    def find_wrapper(self, name, f):
+        """Does F run what it's given? Then at which argument the command starts."""
+        params = [a.arg for a in f.args.posonlyargs + f.args.args if a.arg != "self"]
+        rest = f.args.vararg.arg if f.args.vararg else None
+        for call in ast.walk(f):
+            if isinstance(call, ast.Call) and call.args and (at := self.command_at(call)) is not None and at < len(call.args):
+                for x in ast.walk(call.args[at]):
+                    if isinstance(x, ast.Name) and x.id in params:
+                        self.wrappers[name] = params.index(x.id)
+                    elif isinstance(x, ast.Name) and x.id == rest:
+                        self.wrappers[name] = len(params)
+
+    def command_at(self, call):
+        f = call.func
+        name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else ""
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in ("subprocess", "os"):
+            if name in self.STARTERS:
+                return 0
+            if name.startswith(("exec", "spawn")):
+                return 1 if name[-2:] in ("vp", "ve", "pe") or name[-1] == "v" else 0
+        return self.wrappers.get(name)
+
+    def text(self, node, depth=0):
+        """The possible values of an expression that makes a string, else None."""
+        if depth > 8:
+            return None
+        sub = lambda n: self.text(n, depth + 1)
+        if isinstance(node, ast.Constant):
+            return [node.value] if isinstance(node.value, str) else None
+        if isinstance(node, ast.JoinedStr):
+            return product(sub(v.value if isinstance(v, ast.FormattedValue) else v) or ["*"] for v in node.values)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Div)):
+            a, b = sub(node.left), sub(node.right)
+            return product([a or ["*"], ["/"] if isinstance(node.op, ast.Div) else [""], b or ["*"]]) if a or b else None
+        if isinstance(node, ast.Name) and node.id == "__file__":
+            return [self.m.where_is(self.file)]
+        if isinstance(node, ast.Name):
+            out = [t for v in self.env.get(node.id, []) for t in sub(v) or []]
+            return out[:12] or None
+        if isinstance(node, ast.BoolOp):
+            return [t for v in node.values for t in sub(v) or []][:1] or None
+        if isinstance(node, ast.IfExp):
+            return ((sub(node.body) or []) + (sub(node.orelse) or [])) or None
+        if isinstance(node, ast.Subscript) and ast.unparse(node.value) == "os.environ" and (key := sub(node.slice)):
+            return [HOMES.get(key[0], "*")]
+        if isinstance(node, ast.Call):
+            name = ast.unparse(node.func)
+            args = [sub(a) for a in node.args]
+            if name == "os.path.join":
+                return product(x for i, a in enumerate(args) for x in ([["/"]] if i else []) + [a or ["*"]])
+            if name in ("os.environ.get", "os.getenv") and args and args[0]:
+                return [HOMES[args[0][0]]] if args[0][0] in HOMES else args[1] if len(args) > 1 else None
+            if name in ("os.path.expanduser", "os.path.abspath", "os.path.realpath", "str", "Path", "pathlib.Path") and args:
+                return args[0]
+            if name == "os.path.dirname" and args and args[0]:
+                return [a.rpartition("/")[0] for a in args[0]]
+        return None
+
+    def argv(self, node, depth=0):
+        """The words of a list expression."""
+        if depth > 5:
+            return None
+        if isinstance(node, (ast.List, ast.Tuple)):
+            out = []
+            for e in node.elts:
+                more = self.argv(e.value, depth + 1) if isinstance(e, ast.Starred) else [Alts(self.text(e) or ["*"])]
+                out += more or [Alts(["*"])]
+            return out
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            a = self.argv(node.left, depth + 1)
+            return a + (self.argv(node.right, depth + 1) or [Alts(["*"])]) if a else None
+        if isinstance(node, ast.Name):
+            return next((a for v in self.env.get(node.id, []) if (a := self.argv(v, depth + 1))), None)
+        if isinstance(node, ast.IfExp):
+            return self.argv(node.body, depth + 1) or self.argv(node.orelse, depth + 1)
+        return None
+
+    def visit(self, node, func, local, guarded):
+        cx = Where(self.file, getattr(node, "lineno", 1) + self.base, func)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            func = node.name
+            local = {a.arg for a in ast.walk(node) if isinstance(a, ast.arg)} | {
+                n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        elif isinstance(node, ast.Try) and re.search("OSError|FileNotFoundError|Exception", " ".join(
+                ast.unparse(h.type) if h.type else "Exception" for h in node.handlers)):
+            for child in node.body:
+                self.visit(child, func, local, True)
+            for child in node.handlers + node.orelse + node.finalbody:
+                self.visit(child, func, local, guarded)
+            return
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for name in [node.module] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]:
+                self.m.add(cx, "imports", "module", name or "", argv=tuple(a.name for a in node.names)
+                           if isinstance(node, ast.ImportFrom) else ())
+            if isinstance(node, ast.ImportFrom):
+                self.imports.update({a.asname or a.name: (node.module, a.name) for a in node.names})
+        elif isinstance(node, ast.Call):
+            self.call(node, cx, guarded)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in local:
+            if node.id in self.defs:
+                self.m.add(cx, "calls", "func", self.file + ":" + node.id)
+            elif node.id in self.imports:
+                self.m.add(cx, "calls", "import", ":".join(self.imports[node.id]))
+        elif isinstance(node, ast.Attribute) and node.attr in self.defs and not (
+                isinstance(node.value, ast.Name) and node.value.id in sys.stdlib_module_names):
+            self.m.add(cx, "calls", "func", self.file + ":" + node.attr, MAYBE)
+        if id(node) not in self.done and isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Call)):
+            if t := self.text(node):
+                self.done.update(id(n) for n in ast.walk(node) if isinstance(n, (ast.Constant, ast.JoinedStr, ast.BinOp)))
+                for one in t if "\n" not in t[0] else []:
+                    self.m.path(cx, "names", one, SURE if len(t) == 1 else MAYBE)
+        for child in ast.iter_child_nodes(node):
+            self.visit(child, func, local, guarded)
+
+    def call(self, node, cx, guarded):
+        at = self.command_at(node)
+        name = node.func.attr if isinstance(node.func, ast.Attribute) else ast.unparse(node.func)
+        if at is not None and at < len(node.args):
+            arg = node.args[at]
+            words = self.argv(arg) or None
+            if words is None and self.text(arg):
+                shell = name in ("system", "popen", "getoutput") or any(k.arg == "shell" for k in node.keywords)
+                if shell:
+                    return self.m.shell(self.text(arg)[0], cx)
+                words = self.argv(ast.List(elts=node.args[at:]))   # answer("prog", "arg")
+            if words:
+                self.m.command(cx, words, optional=guarded)
+                return
+        if name == "which" and node.args and self.text(node.args[0]):
+            self.m.add(cx, "looks for", "cmd", self.text(node.args[0])[0])
+            return
+        kind = "reads" if name in self.READERS or name == "load" else "writes" if name in self.WRITERS else "passes"
+        if name == "open":
+            mode = [self.text(a) for a in node.args[1:2] + [k.value for k in node.keywords if k.arg == "mode"]]
+            kind = "writes" if mode and mode[0] and set("wax+") & set(mode[0][0]) else "reads"
+        if name in ("join", "get", "expanduser", "dirname", "abspath"):
+            return   # (a part of a longer expression, or read by visit())
+        for a in node.args:
+            for t in self.text(a) or []:
+                if "\n" not in t and self.m.path(cx, kind, t):
+                    self.done.update(id(n) for n in ast.walk(a))
+
+
+# ---------------------------------------------------------------- the map
+
+class Map:
+    def __init__(self, root):
+        self.root, self.edges, self.seen = root, [], set()
+        self.text, self.links, self.other = {}, {}, []
+        self.installed, self.where = {}, collections.defaultdict(list)   # path on the system <-> file here
+        self.funcs = collections.defaultdict(dict)
+        self.comments, self.names = collections.defaultdict(set), collections.defaultdict(set)
+        self.ipc, self.unclear, self.shells = {}, [], {}
+        for f in self.list_files():
+            full = os.path.join(root, f)
+            if os.path.islink(full):
+                self.links[f] = os.readlink(full)
+            elif os.path.isfile(full):
+                with open(full, "rb") as h:
+                    data = h.read()
+                try:
+                    self.text[f] = "" if b"\0" in data else data.decode()
+                except UnicodeDecodeError:
+                    self.text[f] = ""
+            else:
+                continue
+            if m := re.match(r"packages/[^/]+/files(/.*)|archiso/airootfs(/.*)", f):
+                self.install(m[1] or m[2], f)
+        self.tops = {f.split("/")[0] for f in self.text if "/" in f}
+        self.programs = {os.path.basename(p): f for p, f in self.installed.items() if p.startswith(BINS)}
+        order = sorted(self.text, key=lambda f: not f.endswith("PKGBUILD"))   # (it says what's installed where)
+        for f in order:
+            self.read(f, self.text[f], Where(f, 1, None))
+        for f, target in self.links.items():
+            self.link(f, target)
+        self.finish()
+
+    def list_files(self):
+        r = subprocess.run(["git", "-c", "safe.directory=*", "-C", self.root, "ls-files", "-z", "-co", "--exclude-standard"],
+                           capture_output=True, text=True) if os.path.exists(self.root + "/.git") else None
+        if r and r.returncode == 0:
+            return sorted(set(r.stdout.split("\0")) - SKIP - {""})
+        found = [os.path.relpath(os.path.join(d, f), self.root) for d, subs, fs in os.walk(self.root)
+                 for f in fs + [s for s in subs if os.path.islink(os.path.join(d, s))]]
+        return sorted(f for f in found if f not in SKIP and not f.startswith((".git/", "work/", "out/", "build/", "repo/")))
+
+    def install(self, path, file):
+        self.installed[path] = file
+        self.where[file].append(path)
+
+    def where_is(self, file):
+        return (self.where.get(file) or ["@/" + file])[0]
+
+    def add(self, cx, kind, typ, name, sure=SURE, argv=(), optional=False):
+        key = (cx.file, cx.line, typ, name, kind, argv)
+        if name and key not in self.seen:
+            self.seen.add(key)
+            self.edges.append(Edge(cx.file, cx.line, cx.func, kind, typ, name, sure, argv, optional))
+
+    def path(self, cx, kind, s, sure=SURE):
+        """Adds S if it's a path (alone, or as --option=PATH)."""
+        s = re.sub(r"^--?[\w-]+=(?=[/~@*])|^file://(?=/)|^\[(?=[^]]+\]=)|(?<=.)\]=\S*$", "", s)   # ([PATH]=value too)
+        if ":/" in s or "\n" in s:   # PATH=/a:/b
+            return any([self.path(cx, kind, part, sure) for part in re.split(r"[:\n]", s)])
+        # "$MNT/usr/...": the same place in another root
+        s = re.sub(r"^(?!/(usr|etc|var|boot|root|home)/|[@~])\S*?(?=/(usr|etc|var|boot|root|home)/)", "", s)
+        if (repo := re.sub(r"^\*/", "@/", s)) != s and repo[2:].split("/")[0] in self.tops:   # "$ROOT/packages/..."
+            s = repo
+        elif s.split("/")[0] in self.tops and "/" in s and not self.where.get(cx.file):
+            s = "@/" + s
+        s = os.path.normpath(s) if s[:1] in "/~@" else s
+        if re.fullmatch(r"(\*/)?[\w.-]+(/[\w.-]+)+", s):   # only a part of a path: see finish()
+            self.add(cx, kind, "part", s.removeprefix("*/"), MAYBE)
+            return False
+        if re.search(r"[\s;|<>{}()$\"']", s) or not re.match(r"(/[\w.@*-]+|~|@|/run/user/\*)/.", s):
+            return False
+        if s.startswith(("/dev/", "/proc/", "/sys/")) or len(s.replace("*", "")) < 5:
+            return False
+        self.add(cx, kind, "path", s, MAYBE if "*" in s and sure == SURE else sure)
+        return True
+
+    # ---- running something
+
+    def shell(self, text, cx, parent=None, preset=None):
+        """Bash code: a whole file, a heredoc or the string after sh -c."""
+        sh = Shell(text, cx.line, parent, cx.func, preset)
+        if not cx.func and not parent:
+            self.funcs[cx.file].update(sh.funcs)
+        if parent is None and cx.line == 1:
+            self.shells[cx.file] = sh
+        self.comments[cx.file] |= sh.comments
+        for _ in range(4):
+            before = dict(sh.wrappers)
+            for cmd in sh.cmds:
+                if cmd.func and any(isinstance(p, Var) and (p.name == "@" or p.name.isdigit()) for w in cmd.words for p in w.parts):
+                    self.wrapper(sh, cmd)
+            if before == sh.wrappers:
+                break
+        for values in sh.vars.values():   # a menu: ("TEXT|COMMAND" "TEXT|COMMAND" ...)
+            for v in values if parent is None else []:
+                rows = [(w, (w.plain() or "").partition("|")[2]) for w in v] if isinstance(v, list) else []
+                if any(row.startswith(OWN) for _, row in rows) and all(row for _, row in rows):
+                    for w, row in rows:
+                        self.shell(row, Where(cx.file, w.line, cx.func), sh)
+        for cmd in sh.cmds:
+            here = Where(cx.file, cmd.line, cmd.func)
+            reads_script = self.command(here, sh.argv(cmd.words), sh=sh)
+            dest = ""
+            for op, w in cmd.redirs:
+                for t in sh.expand(w):
+                    if op != "<<<" and self.path(here._replace(line=w.line), "writes" if ">" in op else "reads", t) and ">" in op:
+                        dest = t
+                    elif ">" in op and re.search(r"[^&\d-]", t):
+                        dest = t
+            for w in cmd.words:
+                if m := sh.assigned(w):
+                    for v in w.array or [w]:
+                        for t in sh.expand(v):
+                            self.whole(here._replace(line=v.line), t if w.array else t[m.end():])
+                            self.path(here._replace(line=v.line), "names", t if w.array else t[m.end():])
+            for body, line in cmd.heredocs:
+                self.heredoc(body, here._replace(line=line), reads_script, dest, sh)
+        for case in sh.cases:   # case $x in felineos-a) ...: only so that a path in there is found
+            for patterns, at in case["arms"]:
+                for p in patterns:
+                    self.path(Where(cx.file, sh.base + bisect.bisect_left(sh.lines, at), case["func"]), "names", p)
+        return sh
+
+    def whole(self, cx, t):
+        """A string that's one of our commands from start to end: something may run it."""
+        if m := re.fullmatch(r"(%s[\w-]*\w)( [\w $*-]*|\( .*)?" % OWN, t):
+            self.add(cx, "names", "cmd", m[1], MAYBE)
+
+    def wrapper(self, sh, cmd):
+        result = self.command(None, sh.argv(cmd.words), sh=sh)
+        if isinstance(result, str) and result[:1] == "$":
+            shifts = [c for c in sh.cmds if c.func == cmd.func and c.line <= cmd.line and c.words
+                      and c.words[0].plain() == "shift"]
+            taken = sum(int(c.words[1].plain() or 1) if len(c.words) > 1 else 1 for c in shifts)
+            taken += int(result[1:]) - 1 if result[1:].isdigit() else 0
+            checks = any(c.func == cmd.func and [w.plain() for w in c.words[:2]] == ["command", "-v"] for c in sh.cmds)
+            sh.wrappers.setdefault(cmd.func, (taken, checks))
+
+    def heredoc(self, body, cx, reads_script, dest, sh):
+        python = re.search(r"^(import|from) \w", body, re.M)
+        if reads_script == "bash":
+            self.shell(body, cx, sh)
+        elif reads_script == "python" or (python and not re.search(r"\.\w+$", dest)):
+            self.python(body, cx)
+        elif re.search(r"\.\w+$", dest):   # cat >x.service <<EOF: read it as that kind of file
+            self.read("x" + re.search(r"\.\w+$", dest)[0], body, cx)
+        else:
+            self.config(body, cx)
+
+    @staticmethod
+    def skip(argv, options, positionals, assignments=False):
+        """Where the command starts after its launcher's own arguments."""
+        i, options = 0, options.split()
+        while i < len(argv):
+            a = argv[i][0]
+            if a == "--":
+                i += 1
+                break
+            if a.startswith("-") and len(a) > 1:
+                i += 2 if a in options else 1
+            elif assignments and re.match(r"\w+=", a):
+                i += 1
+            elif positionals:
+                i, positionals = i + 1, positionals - 1
+            else:
+                return i
+        return i + positionals
+
+    def command(self, cx, argv, sh=None, optional=False, depth=0):
+        """Adds what running ARGV means. Returns what the command does with its input ("bash" or "python": it
+        runs it) or "$@"/"$1" if it runs the arguments of the function it's in. CX None: only find that out."""
+        if not argv or depth > 8:
+            return None
+        names, rest, result = argv[0], argv[1:], None
+        first = [a[0] for a in rest]
+        add = self.add if cx else lambda *a, **k: None
+        for name in names[:12]:
+            sure = SURE if len(names) == 1 else MAYBE
+            if name == "$@" or re.fullmatch(r"\$\d", name):
+                self.arguments(cx, name, rest, sh)
+                return name
+            if " " in name.strip():   # cmd="felineos-theme refresh"; $cmd
+                self.command(cx, [Alts([w]) for w in name.split()] + rest, sh, optional, depth + 1)
+                continue
+            funcs = sh
+            while funcs and name not in funcs.funcs:
+                funcs = funcs.parent
+            if funcs:
+                add(cx, "calls", "func", cx and cx.file + ":" + name, sure)
+                if name in funcs.wrappers:
+                    taken, checks = funcs.wrappers[name]
+                    result = self.command(cx, rest[taken:], sh, optional or checks, depth + 1)
+                self.arguments(cx, name, rest, sh)
+                continue
+            base = name.rsplit("/", 1)[-1]
+            if "*" in name and len(base.replace("*", "")) < 4:
+                if cx and name.strip("*"):
+                    self.unclear.append((cx, name))
+                continue
+            if name in BUILTINS or not re.fullmatch(r"[\w.+*@~/:-]+", name):
+                pass
+            elif "*" in name:
+                add(cx, "starts", "cmd", base, UNSURE)
+            elif name.startswith(BINS) or "/" not in name:
+                add(cx, "starts", "cmd", name if name.startswith(BINS) else base, sure,
+                    tuple(a[0] if len(a) == 1 else "*" for a in rest), optional)
+            elif cx:
+                self.path(cx, "starts", re.sub(r"^\./", "@/", name), sure)
+            result = self.special(cx, base, rest, first, sh, depth) or result
+            if base not in PREFIX:
+                self.arguments(cx, base, rest, sh)
+        return result
+
+    def special(self, cx, base, rest, first, sh, depth):
+        add = self.add if cx else lambda *a, **k: None
+        words = [a for a in first if not a.startswith("-")]
+        if base in ("command", "type", "which", "hash") and (base != "command" or first[:1] in (["-v"], ["-V"])):
+            for a in rest:
+                for t in a:
+                    if re.fullmatch(r"[\w./+-]*\w", t) and t[0] != "-":
+                        add(cx, "looks for", "cmd", t)
+            return None
+        if base in PREFIX:
+            options, positionals = PREFIX[base]
+            more = rest[self.skip(rest, options, positionals, base in ("sudo", "env")):]
+            return self.command(cx, more, sh, False, depth + 1)
+        if base in ("bash", "sh", "dash", "zsh", "su", "eval", "trap"):
+            script = first and base == "trap" and first[0] or base == "eval" and " ".join(first)
+            for i, a in enumerate(first[:-1]):
+                if re.fullmatch(r"-[a-z]*c", a) and base not in ("trap", "eval"):
+                    script = first[i + 1]
+                    break
+            if script and script != "-":
+                if cx and script not in ("$@", "*"):
+                    self.shell(script, cx, sh)
+                return script if script[:1] == "$" and script[1:] in "@123456789" else None
+            if base in ("bash", "sh", "dash", "zsh"):
+                at = self.skip(rest, "-o -O", 0)
+                if at < len(rest) and "-s" not in first:
+                    return self.script(cx, rest[at], rest[at + 1:])
+                return "bash"
+        if re.fullmatch(r"python[\d.]*", base):
+            at = self.skip(rest, "-X -W -c -m", 0)
+            if "-c" in first[:at]:
+                code = rest[first.index("-c") + 1:][:1]
+                if cx and code and code[0][0].strip("*"):
+                    self.python(code[0][0], cx._replace(line=code[0].line or cx.line))
+                return None
+            if at < len(rest) and first[at] != "-":
+                return self.script(cx, rest[at], rest[at + 1:])
+            return "python"
+        if base in ("source", ".") and first and cx:
+            for t in rest[0]:
+                self.path(cx, "sources", t)
+        elif base == "find":
+            for i, a in enumerate(first):
+                if a in ("-exec", "-execdir", "-ok"):
+                    return self.command(cx, rest[i + 1:], sh, False, depth + 1)
+        elif base == "systemctl":
+            words = [a for a in rest[self.skip(rest, "-p -t -n -M -H", 0):] if not a[0].startswith("-")]
+            kind = UNIT_VERBS.get(words[0][0]) if words else None
+            for a in words[1:] if kind else []:
+                for t in a:
+                    if len(t.strip("*")) > 2 and not (a is words[1] and first[max(0, first.index(a[0]) - 1)] == "-p"):
+                        add(cx, kind, "unit", t if re.search(UNIT, t) else t + ".service")
+        elif base in ("pgrep", "pkill", "killall", "pidof"):
+            for t in {t for a in rest for w in a for t in re.findall(r"[\w][\w.+-]+", w)}:
+                if t in self.programs or t.startswith(OWN) or (t == (words or [""])[-1] and "-x" in first):
+                    add(cx, "signals" if "kill" in base else "looks for", "cmd", t, MAYBE)
+        elif base in ("pacman", "pacstrap") and first:
+            ops = "".join(a for a in first if re.fullmatch(r"-[A-Z][a-z]*", a))
+            if base == "pacstrap" or ("S" in ops and not set(ops) & set("psilgc")):
+                skip = self.skip(rest, "-C --config --dbpath --gpgdir --logfile --cachedir --ask", 1 if base == "pacstrap" else 0)
+                for a in rest[skip:]:
+                    for t in a:
+                        if re.fullmatch(r"[a-z0-9][\w.+-]+", t):
+                            add(cx._replace(line=a.line or cx.line) if cx else cx, "installs", "pkg", t, SURE if len(a) == 1 else MAYBE)
+        elif base in ("qs", "quickshell") and cx:
+            if "ipc" in first and "call" in first[first.index("ipc"):]:
+                add(cx, "calls", "ipc", ":".join(first[first.index("call") + 1:][:2]))
+        elif base == "hyprctl" and "exec" in first[:3]:
+            self.shell(" ".join(first[first.index("exec") + 1:]), cx or Where("", 1, None), sh) if cx else None
+        return None
+
+    def script(self, cx, alts, rest):
+        """python3 FILE, bash FILE"""
+        for t in alts:
+            if t[:1] == "$" and cx is None:
+                return t
+            if cx and self.path(cx, "starts", t):
+                e = self.edges[-1]
+                if e.type == "path" and e.line == cx.line:
+                    self.edges[-1] = e._replace(argv=tuple(a[0] for a in rest))
+            elif cx and t.strip("*"):
+                self.unclear.append((cx, t))
+        return None
+
+    def arguments(self, cx, base, rest, sh):
+        """Paths, functions and commands inside the arguments."""
+        if not cx:
+            return
+        for i, a in enumerate(rest):
+            here = cx._replace(line=a.line or cx.line)
+            last = i == len(rest) - 1
+            kind = ("writes" if last else "reads") if base in COPIES else "writes" if base in WRITES else (
+                "reads" if base in READS else "passes")
+            if base == "sed" and any(x[0].startswith(("-i", "--in-place")) for x in rest):
+                kind = "writes"
+            for t in a:
+                self.path(here, kind, t, SURE if len(a) == 1 else MAYBE)
+                self.whole(here, t)
+                if "exec_cmd(" in t:
+                    self.lua_commands(t, here, {})
+                if sh and t in sh.funcs and base not in ("echo", "printf") and len(t) > 2:
+                    self.add(here, "passes", "func", cx.file + ":" + t, MAYBE)
+
+    # ---- the other languages
+
+    def python(self, text, cx):
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError):
+            self.unclear.append((cx, "Python code that doesn't parse"))
+            return
+        Py(tree, cx.line, cx.file, self, cx.func)
+        self.comments[cx.file] |= {i for i, l in enumerate(text.split("\n"), cx.line) if l.lstrip().startswith("#")}
+        for node in ast.walk(tree):   # docstrings
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                self.comments[cx.file] |= set(range(node.lineno + cx.line - 1, node.end_lineno + cx.line))
+
+    def blank(self, text, cx, pattern):
+        """TEXT with its comments replaced by spaces. PATTERN: strings, or comments as group 1."""
+        def sub(m):
+            if m[1] is None:
+                return m[0]
+            first = cx.line + text.count("\n", 0, m.start())
+            alone = not text[text.rfind("\n", 0, m.start()) + 1:m.start()].strip()
+            self.comments[cx.file] |= set(range(first if alone else first + 1, first + m[0].count("\n") + 1))
+            return re.sub(r"[^\n]", " ", m[0])
+        return re.sub(pattern, sub, text, flags=re.S)
+
+    def functions(self, text, cx, pattern, end):
+        """Finds the functions and their calls, by name. END(text, match): where a function ends."""
+        found = {}
+        for m in re.finditer(pattern, text):
+            name = next(g for g in m.groups() if g)
+            found[name] = (cx.line + text.count("\n", 0, m.start()), cx.line + text.count("\n", 0, end(text, m)))
+        self.funcs[cx.file].update(found)
+        return found
+
+    def at(self, text, pos, cx):
+        line = cx.line + text.count("\n", 0, pos)
+        return cx._replace(line=line, func=self.inside(cx.file, line) or cx.func)
+
+    def inside(self, file, line):
+        """The function that line is in."""
+        return min(((b - a, n) for n, (a, b) in self.funcs[file].items() if a <= line <= b), default=(0, None))[1]
+
+    def calls(self, text, cx, found, definition):
+        for m in re.finditer(r"(?<![\w\"'-])([A-Za-z_]\w*)\b(?!\s*[:=][^=])", re.sub(r'"(?:\\.|[^"\\\n])*"', lambda s: " " * len(s[0]), text)):
+            if m[1] in found and not re.search(definition, text[max(0, m.start() - 20):m.start()]):
+                here = self.at(text, m.start(), cx)
+                called = text[m.end():m.end() + 1] == "("
+                self.add(here, "calls" if called else "passes", "func", cx.file + ":" + m[1], SURE if called else MAYBE)
+
+    def qml(self, text, cx):
+        text = self.blank(text, cx, r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`[^`]*`|(//[^\n]*|/\*.*?\*/)")
+
+        def end(t, m):
+            depth, i = 0, t.find("{", m.end())
+            for x in re.finditer(r"[{}]", t[i:]):
+                depth += 1 if x[0] == "{" else -1
+                if not depth:
+                    return i + x.start()
+            return len(t)
+        found = self.functions(text, cx, r"\bfunction\s+(\w+)\s*\(", end)
+        self.calls(text, cx, found, r"function\s+$")
+        wrappers = [m[1] for m in re.finditer(r"function\s+(\w+)\s*\(([^)]*)\)", text)
+                    for body in [text[m.end():end(text, m)]] for p in re.findall(r"\w+", m[2])
+                    if re.search(r"(execDetached\(|command\s*[:=]\s*)%s\b" % p, body)]
+        context = re.compile(r"(\b(command|cmd)\s*[:=]|execDetached\(|\b(%s)\([^()\[]*)[^;\n\[]*$" % "|".join(wrappers or ["-"]))
+        for m in re.finditer(r"\[", text):
+            words = self.js_list(text, m.end())
+            if not words or not re.fullmatch(r"[\w./+-]+", words[0][0]):
+                continue
+            start = max(0, m.start() - 160)
+            line_start = text[start:m.start()]
+            if context.search(line_start) or words[0][0].startswith((OWN, *BINS)):
+                self.command(self.at(text, m.start(), cx), words)
+        for m in re.finditer(r"IpcHandler\s*\{", text):
+            body = text[m.end():end(text, re.compile(r"IpcHandler\s*").match(text, m.start()))]
+            if target := re.search(r'target:\s*"([^"]+)"', body):
+                self.ipc[target[1]] = (cx.file, set(re.findall(r"function\s+(\w+)", body)))
+        self.strings(text, cx, r'"((?:\\.|[^"\\\n])*)"|\'((?:\\.|[^\'\\\n])*)\'')
+
+    @staticmethod
+    def js_list(text, i):
+        """The items of the list that starts at I: strings, and * for everything else."""
+        out, item, depth = [], [], 0
+        for t in re.compile(r"\"((?:\\.|[^\"\\\n])*)\"|'((?:\\.|[^'\\\n])*)'|[\[({]|[\])}]|,|[^\s\[\](){},\"']+").finditer(text, i):
+            if not depth and t[0] in ("]", ","):
+                out += [Alts([re.sub(r"\\(.)", r"\1", item[0]) if len(item) == 1 and item[0] is not None else "*"])] if item else []
+                item = []
+                if t[0] == "]":
+                    return out
+                continue
+            depth += (t[0] in tuple("[({")) - (t[0] in tuple("])}"))
+            item.append(t[1] if t[1] is not None else t[2])
+        return out
+
+    def strings(self, text, cx, pattern):
+        for m in re.finditer(pattern, text):
+            before = text[max(0, m.start() - 30):m.start()]
+            kind = "reads" if re.search(r"(path|source|open|dofile|require)\s*[:(]\s*$", before) else "names"
+            self.path(self.at(text, m.start(), cx), kind, next((g for g in m.groups() if g), ""))
+
+    def lua(self, text, cx):
+        text = self.blank(text, cx, r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|(--\[\[.*?\]\]|--[^\n]*)")
+
+        def end(t, m):
+            indent = re.search(r"[ \t]*$", t[:m.start()])[0] if not t[t.rfind("\n", 0, m.start()) + 1:m.start()].strip() else ""
+            stop = re.compile(r"^%send\b" % indent, re.M).search(t, m.end())
+            oneline = re.compile(r"[^\n]*\bend\b").match(t, m.end())
+            return oneline.end() if oneline else stop.start() if stop else len(t)
+        found = self.functions(text, cx, r"\bfunction\s+([\w.]+)\s*\(|\b(\w+)\s*=\s*function\b", end)
+        self.calls(text, cx, found, r"function\s+$")
+        values = {}
+        for m in re.finditer(r"^\s*(?:local\s+)?(\w+)\s*=\s*([^\n]+)", text, re.M):
+            values.setdefault(m[1], []).append(self.lua_text(m[2], values))
+        self.lua_commands(text, cx, values)
+        for m in re.finditer(r"\b(dofile|open|loadfile|require)\s*[(,]\s*(\w+\()?([^\n]+)", text):
+            self.path(self.at(text, m.start(), cx), "reads", self.lua_text(m[3], values))
+        self.strings(text, cx, r'"((?:\\.|[^"\\\n])*)"')
+
+    @staticmethod
+    def lua_text(code, values):
+        """The value of a string expression: "a" .. name .. f(x)."""
+        out, i = "", 0
+        token = re.compile(r"\s*(?:\"((?:\\.|[^\"\\])*)\"|'((?:\\.|[^'\\])*)'|os\.getenv\(\"(\w+)\"\)(?:\s*or\s*\(.*?\)(?=\s|$))?"
+                           r"|\(|([\w.:]+(?:\([^()]*\))?))\s*\)*\s*(\.\.)?")
+        while m := token.match(code, i):
+            if m[1] is not None or m[2] is not None:
+                out += re.sub(r"\\(.)", r"\1", m[1] if m[1] is not None else m[2])
+            elif m[3] or m[4]:
+                known = values.get(m[4]) or [HOMES.get(m[3], "*")]
+                out += known[0]
+            i = m.end()
+            if not m[5] and m[0].strip() != "(":
+                break
+        return re.sub(r"\*\*+", "*", out) or "*"
+
+    def lua_commands(self, text, cx, values):
+        for m in re.finditer(r"\b(?:exec_cmd|os\.execute|io\.popen|exec_raw)\s*\(", text):
+            here = self.at(text, m.start(), cx) if values else cx
+            self.shell(self.lua_text(text[m.end():], values), here, Shell(""))
+
+    def config(self, text, cx):
+        """KEY = VALUE files and all others: commands behind the keys that run something, and every path."""
+        for i, line in enumerate(text.split("\n"), cx.line):
+            here = cx._replace(line=i)
+            if re.match(r"\s*(#|//|;|--|!|/?\*)", line):
+                self.comments[cx.file].add(i)
+                continue
+            code = re.sub(r"(^|\s)(#|//)\s.*", "", line)
+            m = re.match(r'\s*"?([\w.-]+)"?\s*[:=]\s*(.*?),?\s*$', code)
+            if m and re.fullmatch(r"(\w+_cmd|on-.*|exec.*|Exec|TryExec|command|menu-actions)", m[1]):
+                value = m[2]
+                if value[:1] == '"':
+                    value = (re.match(r'"((?:\\.|[^"\\])*)"', value) or [0, ""])[1].replace('\\"', '"').replace("\\\\", "\\")
+                # .desktop: %U is the file it opens; mako: "exec CMD"
+                self.shell(re.sub(r"%[a-zA-Z]\b", "", value), here, Shell(""))
+            for cmd in re.findall(r"\bcmd\[[^]]*\]\s*(.*)", code):   # hyprlock labels
+                self.shell(cmd, here, Shell(""))
+            include = re.match(r"\s*(?:include|source|Include)\s*=?\s*(\S+)", code)
+            for t in [include[1]] if include else re.findall(r"(?<![\w.*:/}-])(?:~|\$\{?HOME\}?|/[\w.-]+)/[\w./*@+-]+", code):
+                self.path(here, "reads" if include else "names", re.sub(r"^\$\{?HOME\}?", "~", t))
+
+    def unit(self, text, cx):
+        drop_in = re.search(r"/([^/]+)\.d/[^/]+\.conf$", cx.file)
+        if drop_in:
+            self.add(cx, "changes", "unit", drop_in[1])
+        for m in re.finditer(r"^(\w+)[ \t]*=[ \t]*((?:.*\\\n)*.*)$", text, re.M):
+            here, key, value = cx._replace(line=cx.line + text.count("\n", 0, m.start())), m[1], m[2]
+            if key.startswith("Exec") and value:
+                self.shell(re.sub(r"^[-@:+!]+", "", value).replace("$$", "$"), here, Shell(""))
+            elif key in ("Wants", "Requires", "BindsTo", "Upholds", "OnFailure", "OnSuccess", "Unit", "Also", "Service", "PartOf",
+                         "Requisite", "Before", "After", "WantedBy", "RequiredBy", "Alias", "Conflicts", "Sockets"):
+                kind = {"After": "waits for", "Before": "runs before", "WantedBy": "started by", "RequiredBy": "started by",
+                        "PartOf": "stops with", "Conflicts": "stops", "Alias": "also called"}.get(key, "starts")
+                for unit in value.split():
+                    self.add(here, kind, "unit", unit)
+            else:
+                kind = "reads" if key.startswith(("Condition", "Assert", "Environment", "ReadOnly")) else "names"
+                for t in value.split():
+                    self.path(here, kind, t.lstrip("|!-"))
+        for i, line in enumerate(text.split("\n"), cx.line):
+            if line[:1] in "#;" and line:
+                self.comments[cx.file].add(i)
+
+    def hook(self, text, cx):
+        types = re.findall(r"^Type\s*=\s*(\w+)", text, re.M)
+        for i, line in enumerate(text.split("\n"), cx.line):
+            key, _, value = (p.strip() for p in line.partition("="))
+            here = cx._replace(line=i)
+            if key == "Exec":
+                self.shell(value, here, Shell(""))
+            elif key == "Depends":
+                self.add(here, "depends", "pkg", value)
+            elif key == "Target" and "Package" in types:
+                self.add(here, "waits for", "pkg", value, MAYBE if "*" in value else SURE)
+            elif key == "Target":
+                self.path(here, "waits for", "/" + value.lstrip("!"))
+            elif line.startswith("#"):
+                self.comments[cx.file].add(i)
+
+    def pkgbuild(self, text, cx):
+        folder = os.path.dirname(cx.file)
+        sh = self.shell(text, cx, preset={"pkgdir": "", "startdir": "@/" + folder, "srcdir": "*"})
+        name = os.path.basename(folder)
+        for var, kind, typ in (("depends", "depends", "pkg"), ("makedepends", "depends", "pkg"), ("backup", "keeps", "path")):
+            for value in sh.vars.get(var, []):
+                for w in value if isinstance(value, list) else []:
+                    word = sh.expand(w)[0]
+                    self.add(Where(cx.file, w.line, None), kind, typ, "/" + word if typ == "path" else re.split("[<>=]", word)[0])
+        for value in sh.vars.get("install", []):
+            self.add(Where(cx.file, value.line, None), "runs at install", "path", "@/" + folder + "/" + sh.expand(value)[0])
+        for cmd in sh.cmds:
+            argv = [a[0] for a in sh.argv(cmd.words)]
+            if argv[:1] == ["install"] and any(a.startswith("/") for a in argv):   # files installed one by one
+                goal = next(a for a in argv if a.startswith("/"))
+                files = [a for a in argv[1:] if not a.startswith("-") and a != goal]
+                into = goal + "/" if any(re.fullmatch(r"-[\w]*t|-[\w]*d\w*t", a) for a in argv) else goal
+                for f in files:
+                    self.install(into + os.path.basename(f) if into.endswith("/") else into, f[2:] if f.startswith("@/") else cx.file)
+            # VAR=.../our templates PROGRAM ... OUR FOLDER: a build step fills every template into that folder.
+            sets = [sh.expand(w)[0].partition("=") for w in cmd.words if sh.assigned(w)]
+            if argv and sets and "TEMPLATE" in sets[0][0] and argv[-1].startswith("/"):
+                for p in [p for p in self.installed if p.startswith(sets[0][2] + "/")]:
+                    self.install(argv[-1] + p[len(sets[0][2]):], self.installed[p])
+        self.where[cx.file].append("package " + name)
+
+    def workflow(self, text, cx):
+        lines = text.split("\n")
+        for i, line in enumerate(lines):
+            m = re.match(r"(\s*)(- )?run:\s*(.*)", line)
+            if not m:
+                if line.lstrip().startswith("#"):
+                    self.comments[cx.file].add(i + 1)
+                continue
+            body, start = m[3], i + 1
+            if body[:1] in ("|", ">"):
+                indent, end = len(m[1]) + len(m[2] or ""), i + 1
+                while end < len(lines) and (not lines[end].strip() or len(lines[end]) - len(lines[end].lstrip()) > indent):
+                    end += 1
+                body, start = "\n".join(lines[i + 1:end]), i + 2
+            self.shell(re.sub(r"\$\{\{.*?\}\}", "*", body), cx._replace(line=start), Shell(""))
+
+    def read(self, name, text, cx):
+        """Reads one file as what it is."""
+        first, base = text[:200].split("\n")[0], os.path.basename(name)
+        if not text:
+            return
+        if base == "PKGBUILD":
+            self.pkgbuild(text, cx)
+        elif base.endswith(".py") or re.match(r"#!.*python", first):
+            self.python(text, cx)
+        elif base.endswith((".sh", ".install", ".bash_profile", ".zlogin", ".bash")) or re.match(r"#!.*\b(ba|z|da)?sh\b", first):
+            self.shell(text, cx)
+        elif base.endswith(".qml"):
+            self.qml(text, cx)
+        elif base.endswith(".lua"):
+            self.lua(text, cx)
+        elif re.search(UNIT, base) or re.search(r"/systemd/(system|user)/[^/]+\.d/", name):
+            self.unit(text, cx)
+        elif base.endswith(".hook"):
+            self.hook(text, cx)
+        elif re.match(r"\.github/workflows/", name):
+            self.workflow(text, cx)
+        elif base.startswith("packages.") or base.endswith(".preset"):
+            for i, line in enumerate(text.split("\n"), 1):
+                words = line.split("#")[0].split()
+                if line.startswith("#"):
+                    self.comments[cx.file].add(i)
+                elif base.endswith(".preset") and len(words) > 1:
+                    self.add(cx._replace(line=i), words[0] + "s", "unit", words[1])
+                elif words:
+                    self.add(cx._replace(line=i), "depends", "pkg", words[0])
+        elif base.endswith((".md", ".asc", ".svg", "LICENSE")):
+            self.other.append(name)
+        else:
+            self.config(re.sub(r"<!--.*?-->", lambda m: re.sub(r"[^\n]", " ", m[0]), text, flags=re.S), cx)
+
+    def link(self, file, target):
+        cx = Where(file, 1, None)
+        if m := re.search(r"/([^/]+)\.(wants|requires)/([^/]+)$", file):
+            self.add(cx, "enables", "unit", m[3])
+        full = target if target.startswith("/") else os.path.normpath(os.path.join(os.path.dirname(self.where_is(file)), target))
+        self.path(cx, "links to", full)
+
+    def finish(self):
+        """Joins what's only known once every file is read."""
+        modules = {os.path.basename(f)[:-3]: f for f in self.text if f.endswith(".py")}
+        out = []
+        for e in self.edges:
+            if e.type == "module" and e.name in modules:
+                missing = [n for n in e.argv if n not in self.names[modules[e.name]] and n != "*"]
+                e = e._replace(type="path", name=self.where_is(modules[e.name]), argv=tuple(missing))
+            elif e.type == "import":
+                module, _, func = e.name.partition(":")
+                if module not in modules or func not in self.funcs[modules[module]]:
+                    continue
+                e = e._replace(type="func", name=modules[module] + ":" + func)
+            elif e.type == "ipc" and e.name.partition(":")[0] in self.ipc:
+                target, _, func = e.name.partition(":")
+                file, known = self.ipc[target]
+                if func in known:
+                    e = e._replace(type="func", name=file + ":" + func)
+            elif e.type == "cmd" and e.kind == "starts":
+                for s in self.edges:   # a function of a file it sources
+                    if s.file == e.file and s.kind == "sources" and e.name in self.funcs.get(self.installed.get(s.name), ()):
+                        e = e._replace(kind="calls", type="func", name=self.installed[s.name] + ":" + e.name)
+            elif e.type == "part":
+                whole = [p for p in self.installed if p.endswith("/" + e.name)]
+                out += [e._replace(type="path", name=p) for p in whole[:8]]
+                continue
+            out.append(e)
+        self.edges = out
+
+    # ---- questions
+
+    def find(self, what):
+        """What the user means: (files, functions, other names)."""
+        file, _, func = what.rpartition(":")
+        if file and (hits := [f for f in self.find(file)[0] if func in self.funcs[f]]):
+            return [], [f + ":" + func for f in hits], []
+        exact = [f for f in [*self.text, *self.links] if f == what or what in self.where.get(f, [])]
+        files = exact or [f for f in [*self.text, *self.links] if f.endswith("/" + what)]
+        return files, [], [] if files else [what]
+
+    def users(self, files, funcs, names):
+        """The connections to these files, functions or names."""
+        paths = {p for f in files for p in self.where.get(f, []) if p.startswith("/")} | {"@/" + f for f in files}
+        bases = {os.path.basename(p) for p in paths}
+        programs = {os.path.basename(p) for p in paths if p.startswith(BINS)}
+        packages = {f.split("/")[1] for f in files if f.endswith("/PKGBUILD")} | set(names)
+        for e in self.edges:
+            n, base, sure = e.name, e.name.rpartition("/")[2], e.sure
+            if e.type == "func":
+                hit = n in funcs or (n.partition(":")[0] in files and e.file not in files)
+            elif funcs or e.file in files:
+                hit = False
+            elif e.type == "cmd":
+                hit = n in paths or (n == base and n in programs) or base in names
+                if "*" in n and any(fnmatch.fnmatch(p, n) for p in programs | set(names)):
+                    hit = True
+            elif e.type == "path":
+                hit = n in paths or any(x in n for x in names)
+                if not hit and files and "*" in n:   # (* also fits a "/": the folder the file is in)
+                    hit = any(fnmatch.fnmatch(p, n) for p in paths)
+                    sure = MAYBE if any(n.count("/") == p.count("/") for p in paths) else FOLDER
+                if not hit and files and "felineos" in n:   # a folder of ours that the file is in
+                    hit, sure = any(p.startswith(n.rstrip("/") + "/") for p in paths), FOLDER
+            elif e.type == "unit":
+                hit = n in bases or re.sub("@.*[.]", "@.", n) in bases or any(n in (x, x + ".service") for x in names)
+            else:
+                hit = n in packages
+            if hit:
+                yield e._replace(sure=sure)
+
+    def next(self, e):
+        """Who that is, for --all: the function the connection is in, or the file."""
+        return ([], [e.file + ":" + e.func], []) if e.func in self.funcs[e.file] else ([e.file], [], [])
+
+    def mentions(self, files, funcs, names, known):
+        """Lines that name it without a known connection: (file, line, is it only text)."""
+        words = {os.path.basename(f) for f in files} | {f.rpartition(":")[2] for f in funcs} | set(names)
+        words = sorted(words, key=len, reverse=True)
+        pattern = re.compile("|".join(re.escape(w) if w in names and not re.fullmatch(r"[\w-]+", w) else
+                                      r"(?<![\w-])%s(?![\w-]|\.\w)" % re.escape(w) for w in words))
+        only = {f.partition(":")[0] for f in funcs}
+        starts = {(f, self.funcs[f][n][0]) for f, _, n in (x.rpartition(":") for x in funcs)}
+        for f, text in self.text.items():
+            if f in files or (only and f not in only) or not pattern.search(text):
+                continue
+            for i, line in enumerate(text.split("\n"), 1):
+                if (f, i) not in known and (f, i) not in starts and (m := pattern.search(line)):
+                    comment = re.search(r"(^|\s)(#|//|--|<!--)\s", line[:m.start()])
+                    message = re.match(r"\s*(echo|printf|log|note|die|warn|red|infra|fail|notify|notify-send|Description|title|Name)\b", line)
+                    yield f, i, bool(f in self.other or i in self.comments[f] or comment or message)
+
+    def package_programs(self, name, db):
+        """The programs of a package, if it's installed here."""
+        for d in sorted(os.listdir(db + "/local")) if os.path.isdir(db + "/local") else []:
+            if d.rsplit("-", 2)[0] == name:
+                with open(f"{db}/local/{d}/files") as h:
+                    return re.findall(r"^usr/bin/([^/\n]+)$", h.read(), re.M)
+        return []
+
+
+def show(edges, name_of=lambda e: "", indent="  "):
+    for e in sorted(edges, key=lambda e: (e.file, e.line)):
+        what = " ".join([name_of(e), *(e.argv if e.type in ("cmd", "path") else ())]).strip()
+        print(f"{indent}{e.kind:<11} {e.file}:{e.line}{' in ' + e.func if e.func else ''}{'   ' + what[:90] if what else ''}")
+
+
+def uses(m, what, everything, all_text, db):
+    files, funcs, names = m.find(what)
+    if names and (programs := m.package_programs(what, db)):
+        names = list(dict.fromkeys(names + programs))
+        print(f"{what} is a package with: {' '.join(programs)}")
+    for f in files:
+        print(f + "".join("  -> " + p for p in m.where.get(f, [])))
+    edges = list(m.users(files, funcs, names))
+    started = {(e.file, e.line) for e in edges if e.kind == "starts"}
+    edges = [e for e in edges if e.kind not in ("names", "passes", "reads") or (e.file, e.line) not in started]
+    known = {(e.file, e.line) for e in edges}
+    named = list(m.mentions(files, funcs, names, known))
+    if not (files or funcs or edges or named):
+        print(f"Nothing here is called {what}. (Names put together while a program runs can't be found.)")
+        return 1
+    label = (lambda e: e.name.replace("@/", "")) if names or len(files) > 1 else (lambda e: "")
+    for sure in (SURE, MAYBE, UNSURE):
+        some = [e for e in edges if e.sure == sure]
+        if some:
+            print(f"\n{sure}:")
+            show(some, label)
+        if sure == UNSURE and (code := [(f, i) for f, i, text in named if not text]):
+            print("\nnot sure, named in code in a way this tool doesn't understand:" if not some else "  (named in code)")
+            for f, i in code:
+                print(f"  {f}:{i}{' in ' + m.inside(f, i) if m.inside(f, i) else ''}   {m.text[f].split(chr(10))[i - 1].strip()[:110]}")
+    text = [(f, i) for f, i, only in named if only]
+    for title, some in ((f"{FOLDER} (builds, checks, copies or lists it)", [(e.file, e.line) for e in edges if e.sure == FOLDER]),
+                        ("only mentioned in text (comments, messages, documents)", text)):
+        lines = collections.defaultdict(dict)
+        for f, i in some:
+            lines[f][str(i)] = 1
+        hide = some is text and not all_text
+        if some:
+            print(f"\n{title}:" + (f" {len(text)} lines in {len(lines)} files (--text shows them)" if hide else ""))
+        for f, i in lines.items() if not hide else []:
+            print(f"  {f}:{','.join(i)}")
+    if not edges and not any(not t for *_, t in named):
+        print("\nNo connection found. That's not a proof: names put together while a program runs can't be found.")
+    if everything:
+        direct = lambda some: [e for e in some if e.sure != FOLDER]
+        walk(direct(edges), lambda node: direct(m.users(*node)), m.next, "\nwho uses those, step by step:")
+    return 0
+
+
+def walk(edges, more, following, title):
+    """The connections of the connections. Everything only once, so a circle ends."""
+    print(title)
+    seen, queue = set(), [(e, 1) for e in edges]
+    while queue:
+        e, depth = queue.pop(0)
+        node = following(e)
+        key = str(node)
+        if key in seen or not any(node):
+            continue
+        seen.add(key)
+        new = list(more(node))
+        if new:
+            print(f"  {'step ' + str(depth + 1)}: {(node[1] or node[0] or node[2])[0]}")
+            show(new, lambda e: (e.name if len(node[0]) != 1 else "") + ("" if e.sure == SURE else f" ({e.sure})"), "      ")
+            queue += [(x, depth + 1) for x in new]
+
+
+def target(m, e):
+    """The file or function a connection goes to, as for find(); nothing if it isn't ours."""
+    if e.type == "func":
+        return [], [e.name], []
+    base = e.name.rpartition("/")[2]
+    file = m.installed.get(e.name) or (e.name[2:] if e.name.startswith("@/") else None)
+    if e.type == "cmd":
+        file = file or m.programs.get(base)
+    elif e.type == "unit":
+        file = next((f for f in m.text if f.endswith("/" + base)), None)
+    elif e.type == "pkg" and f"packages/{e.name}/PKGBUILD" in m.text:
+        file = f"packages/{e.name}/PKGBUILD"
+    return ([file] if file in m.text else []), [], []
+
+
+def outgoing(m, node):
+    files, funcs, _ = node
+    return [e for e in m.edges if e.file in files or (e.func and e.file + ":" + e.func in funcs)]
+
+
+def needs(m, what, everything):
+    files, funcs, names = m.find(what)
+    if names:
+        print(f"{what} isn't a file or function here.")
+        return 1
+    groups = collections.defaultdict(list)
+    for e in outgoing(m, (files, funcs, [])):
+        if not (e.type == "func" and files and e.name.partition(":")[0] in files):   # (its own functions)
+            groups[e.kind, e.name.replace("@/", ""), e.sure].append(f"{e.line}" if len(files) < 2 else f"{e.file}:{e.line}")
+    for f in files or funcs:
+        print(f)
+    for (kind, name, sure), lines in sorted(groups.items()):
+        print(f"  {kind:<11} {name}{'' if sure == SURE else ' (' + sure + ')'}   line {', '.join(dict.fromkeys(lines))}")
+    if everything:
+        walk(outgoing(m, (files, funcs, [])), lambda node: [e for e in outgoing(m, node) if any(target(m, e))],
+             lambda e: target(m, e), "\nwhat those use (only our own parts), step by step:")
+    return 0
+
+
+def way(m, a, b):
+    """The shortest way from A to B."""
+    goal = m.find(b)
+    queue, seen = [(m.find(a), [])], set()
+    while queue:
+        node, steps = queue.pop(0)
+        for e in outgoing(m, node):
+            if e.kind in ("runs before", "waits for", "looks for", "names"):
+                continue
+            to = target(m, e)
+            if set(to[0]) & set(goal[0]) or set(to[1]) & set(goal[1]) or e.name in goal[2]:
+                show(steps + [e], lambda e: "-> " + e.name)
+                return 0
+            if any(to) and str(to) not in seen:
+                seen.add(str(to))
+                queue.append((to, steps + [e]))
+    print(f"No way found from {a} to {b}. (That's not a proof.)")
+    return 1
+
+
+# ---------------------------------------------------------------- check
+
+class Packages:
+    """What pacman's data on this PC says: which package has which program and unit, and what it depends on."""
+    def __init__(self, db, repos):
+        self.depends, self.provides = {}, collections.defaultdict(set)
+        self.owners, self.missing = collections.defaultdict(set), []
+        for repo in repos:   # (*.files, from pacman -Fy, also has the file lists)
+            file = next((f for f in (f"{db}/sync/{repo}.files", f"{db}/sync/{repo}.db") if os.path.exists(f)), None)
+            if not file:
+                self.missing.append(repo)
+                continue
+            with tarfile.open(file) as tar:
+                for member in tar:
+                    if member.isfile():
+                        self.entry(member.name.split("/")[0], tar.extractfile(member).read().decode(errors="replace"))
+        for d in os.listdir(db + "/local") if os.path.isdir(db + "/local") else []:
+            for part in ("desc", "files"):
+                if os.path.exists(f"{db}/local/{d}/{part}"):
+                    with open(f"{db}/local/{d}/{part}", errors="replace") as h:
+                        self.entry(d, h.read())
+
+    def entry(self, folder, text):
+        name = folder.rsplit("-", 2)[0]
+        for block in text.split("\n\n") if not text.startswith("%FILES%") else [text]:
+            key, *values = block.strip().split("\n")
+            if key == "%NAME%":
+                self.provides[name].add(name)
+                self.depends.setdefault(name, [])
+            elif key == "%DEPENDS%" and not self.depends.get(name):
+                self.depends[name] = [re.split("[<>=]", v)[0] for v in values]
+            elif key == "%PROVIDES%":
+                for v in values:
+                    self.provides[re.split("[<>=]", v)[0]].add(name)
+            elif key == "%FILES%":
+                for v in re.findall(r"^usr/(?:bin|lib/systemd/(?:system|user))/([^/\n]+)$", text, re.M):
+                    self.owners[v].add(name)
+
+    def closure(self, names):
+        """These packages with everything they pull in, and whether all of it is known."""
+        out, queue, whole = set(), list(names), True
+        while queue:
+            name = queue.pop()
+            if name in out:
+                continue
+            out.add(name)
+            if name in self.depends:
+                queue += self.depends[name]
+            elif name in self.provides:
+                queue += self.provides[name]
+            elif ".so" not in name:
+                whole = False
+        return out, whole
+
+
+def accepted(sh):
+    """The first arguments a bash program takes: (patterns, the one it assumes), or None if it doesn't refuse others."""
+    patterns, default, refuses = [], "", False
+    for case in sh.cases:
+        on = case["on"].parts
+        if case["func"] or len(on) != 1 or not isinstance(on[0], Var) or on[0].name != "1":
+            continue
+        for p, at in case["arms"]:
+            patterns += [x for x in p if x != "*"]
+        p, at = case["arms"][-1] if case["arms"] else ([], 0)
+        if p == ["*"] and re.search(r"unknown|usage|invalid", sh.s[at:case["end"]], re.I):
+            refuses, default = True, (on[0].default.plain() if on[0].default else "") or ""
+    for cmd in sh.cmds:   # [[ $1 == --stop ]]
+        for a, b, c in zip(cmd.words, cmd.words[1:], cmd.words[2:]):
+            if len(a.parts) == 1 and isinstance(a.parts[0], Var) and a.parts[0].name == "1" and b.plain() in ("==", "="):
+                patterns.append(c.plain() or "*")
+    return (patterns, default) if refuses else None
+
+
+def check(m, db):
+    broken, unsure = [], collections.defaultdict(list)
+
+    def bad(e, text):
+        (broken if e.sure == SURE and not e.optional else unsure[text]).append((e.file, e.line, text))
+
+    conf = m.text.get("archiso/pacman.conf", "")
+    repos = [r for r in re.findall(r"^\[([\w-]+)\]", conf, re.M) if r not in ("options", "felineos")] or ["core", "extra"]
+    pk = Packages(db, repos)
+    ours = {f.split("/")[1]: f for f in m.text if f.endswith("/PKGBUILD")}
+    listed = lambda *kinds: [e for e in m.edges if e.type == "pkg" and e.kind in kinds]
+    for name, f in ours.items():
+        pk.depends[name] = [e.name for e in listed("depends") if e.file == f]
+        pk.provides[name].add(name)
+    iso = pk.closure([e.name for e in listed("depends") if "/packages." in "/" + e.file])
+    target_list = [e.name for e in listed("installs") if m.where.get(e.file)]
+    installed = pk.closure(["base", *target_list])
+    units = {os.path.basename(f) for f in [*m.text, *m.links]} | {
+        os.path.basename(e.name) for e in m.edges if e.kind == "writes" and e.type == "path"}
+    written = {e.name for e in m.edges if e.kind == "writes" and e.type == "path"}
+    folders = {p[:i] for p in [*m.installed, *("@/" + f for f in [*m.text, *m.links])] for i in range(len(p)) if p[i] == "/"}
+    known_names = {x for f in [*m.text, *m.links] for x in (os.path.basename(f), os.path.basename(f).split(".")[0])} | set(ours) | {
+        os.path.basename(p) for p in m.installed}
+    rules = {f: a for f, sh in m.shells.items() if (a := accepted(sh))}
+
+    def external(e, what, kind):
+        """Does a package we install have this program or unit?"""
+        owners = pk.owners.get(what) or (pk.owners.get(re.sub("@.*[.]", "@.", what)) if kind == "unit" else None)
+        package = re.match(r"packages/([^/]+)/", e.file)
+        have, whole = pk.closure(["base", package[1]]) if package else (iso[0] | installed[0], iso[1] and installed[1])
+        owners = owners or {re.sub(UNIT, "", what)} & (have | installed[0])   # (nobody knows: a package with that very name)
+        if not owners:
+            unsure[f"{kind} {what}: no function, and no package this PC knows has it"].append((e.file, e.line))
+        elif not owners & have:
+            names = " or ".join(sorted(owners)[:3])
+            if e.optional or any(x.file == e.file and x.kind == "looks for" and x.name == what for x in m.edges):
+                unsure[f"{kind} {what} needs package {names}, and nothing we install has it; the code checks whether it's there"
+                       ].append((e.file, e.line))
+                return
+            if owners & installed[0]:
+                unsure[f"{kind} {what}: package {names} is installed by the installer, but isn't in {package[1]}'s depends"
+                       ].append((e.file, e.line))
+            elif whole and not e.sure == UNSURE:
+                bad(e, f"{kind} {what} needs package {names}, and nothing we install has it")
+            else:
+                unsure[f"{kind} {what} needs package {names}; not every dependency is known here"].append((e.file, e.line))
+
+    for e in m.edges:
+        base, shipped = e.name.rpartition("/")[2], bool(m.where.get(e.file)) and not e.file.endswith("PKGBUILD")
+        if e.type == "cmd" and "*" not in e.name:
+            if base.startswith(OWN):
+                if e.kind == "names" and base not in m.programs and base not in known_names:
+                    unsure["named like a program of ours, but there's none (it can be something else)"].append((e.file, e.line, base))
+                elif e.kind == "names":
+                    pass
+                elif base not in m.programs:
+                    bad(e._replace(optional=False), f"{e.kind} {base}, and there's no such program")
+                elif e.name != base and e.name not in m.installed:
+                    bad(e, f"{e.kind} {e.name}, but it's installed as {m.where_is(m.programs[base])}")
+            elif shipped and e.kind == "starts" and not (base in m.programs and (   # (a package can't use the ISO's own)
+                    e.file.startswith("archiso/") or m.programs[base].startswith("packages/"))):
+                external(e, base, "program")
+            rule = rules.get(m.programs.get(base))
+            if rule and e.kind == "starts" and base.startswith(OWN):
+                arg = e.argv[0] if e.argv else rule[1]
+                if not re.search(r"[*$]", arg) and not any(fnmatch.fnmatchcase(arg, p) for p in rule[0]):
+                    bad(e, f"starts `{base} {arg}`, which it doesn't know ({m.programs[base]})")
+        elif e.type == "path":
+            if e.kind == "imports" and e.argv:
+                bad(e, f"imports {', '.join(e.argv)}, which isn't in {e.name}")
+            ours_path = e.name.startswith("@/") or re.match(r"/(usr|etc)/.*felineos", e.name)
+            known = e.name in m.installed or e.name in folders or e.name in written or e.name[2:] in m.text or e.name[2:] in m.links
+            if e.kind == "keeps" or (e.kind == "links to" and e.name.startswith("/etc/")):
+                ours_path = True
+            if not ours_path or known or e.kind == "writes" or re.match(r"@/(work|out|build|repo)/", e.name):
+                continue
+            if e.kind == "links to" and e.name.startswith("/usr/"):
+                continue
+            if "*" not in e.name:
+                bad(e, f"{e.kind} {e.name.replace('@/', '')}, which doesn't exist")
+            elif not any(fnmatch.fnmatch(p, e.name) for p in [*m.installed, *folders, *("@/" + f for f in m.text), *written]):
+                unsure[f"{e.name.replace('@/', '')} fits no file"].append((e.file, e.line))
+        elif e.type == "unit" and "*" not in e.name and e.kind != "also called":
+            if e.name not in units and e.name.startswith(OWN):
+                bad(e, f"{e.kind} unit {e.name}, which doesn't exist")
+            elif e.name not in units and shipped and re.search(UNIT, e.name) and e.kind in ("enables", "starts", "changes"):
+                external(e, e.name, "unit")
+        elif e.type == "pkg" and e.kind in ("depends", "installs") and "*" not in e.name:
+            if e.name.startswith(OWN) and e.name not in ours and ".db" not in e.name:
+                bad(e, f"{e.kind} package {e.name}, and there's no such package")
+            elif not pk.missing and e.sure == SURE and not e.name.startswith(OWN) and e.name not in pk.provides:
+                bad(e, f"{e.kind} package {e.name}, which isn't in {', '.join(repos)}")
+        elif e.type == "ipc":
+            bad(e, f"calls {e.name.replace(':', ' ')}, which no IpcHandler has")
+        elif e.type == "module" and e.name.partition(".")[0] not in sys.stdlib_module_names:
+            unsure[f"Python module {e.name}: not from Python itself"].append((e.file, e.line))
+    for f, sh in m.shells.items():   # archiso: files get mode 644 unless they're in this list
+        rights = {k[1]: k[2] for v in sh.vars.get("file_permissions", []) for w in v if (k := re.match(r"\[(.*)\]=(.*)", w.plain() or ""))}
+        for path in rights:
+            if path.rstrip("/") not in m.installed and path.rstrip("/") not in folders:
+                broken.append((f, 1, f"file_permissions has {path}, which doesn't exist"))
+        for path, file in m.installed.items() if rights else []:
+            if file.startswith("archiso/") and path.startswith(BINS) and not re.search(r"[1357]", rights.get(path, "")[-3:-2]):
+                broken.append((file, 1, f"{path} can't be started: it isn't in {f}'s file_permissions with a mode like 755"))
+    for f in m.text:   # files that only we can use
+        mine = [p for p in m.where[f] if re.match(r"/.*/felineos", p) and not re.search(r"\.(d|wants)/|/(systemd|libalpm|applications|polkit-1)/", p)]
+        if (mine or f.startswith("scripts/")) and not next(m.users([f], [], []), None) and not any(
+                x[0] in m.other for x in m.mentions([f], [], [], ())):   # (a document tells people to use it)
+            unsure["found nothing that uses these files (look before you delete one)"].append((f, 1))
+    for cx, name in m.unclear:
+        unsure["what runs here is only known at run time"].append((cx.file, cx.line))
+    print(f"Broken: {len(set(broken))}")
+    for f, line, text in sorted(set(broken)):
+        print(f"  {f}:{line}: {text}")
+    print(f"\nNot sure: {len(unsure)}")
+    for text, places in sorted(unsure.items()):
+        spots = list(dict.fromkeys(":".join(map(str, p[:2])) + (f" ({p[2]})" if len(p) > 2 and p[2] != text else "") for p in places))
+        print(f"  {text}\n      {'  '.join(spots[:8])}{f'  and {len(spots) - 8} more' if len(spots) > 8 else ''}")
+    if pk.missing:
+        print(f"\n(No package lists for {', '.join(pk.missing)} in {db}/sync: packages were checked less.)")
+    print(f"\nLooked at {len(m.edges)} connections in {len(m.text) + len(m.links)} files.")
+    return 1 if broken else 0
+
+
+def main(args):
+    options = {"--root": os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "--db": "/var/lib/pacman"}
+    flags = {a for a in args if a in ("--all", "--text")}
+    args = [a for a in args if a not in flags]
+    for o in options:
+        if o in args[:-1]:
+            i = args.index(o)
+            options[o] = os.path.abspath(args[i + 1])
+            del args[i:i + 2]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0 if args else 2
+    if (args[0], len(args)) not in (("uses", 2), ("needs", 2), ("path", 3), ("check", 1)):
+        print("felineos-map: unknown command or wrong number of arguments (see: felineos-map --help)", file=sys.stderr)
+        return 2
+    m = Map(options["--root"])
+    if not m.text:
+        raise OSError(f"no files in {options['--root']}")
+    if args[0] == "check":
+        return check(m, options["--db"])
+    if args[0] == "path":
+        return way(m, args[1], args[2])
+    if args[0] == "needs":
+        return needs(m, args[1], "--all" in flags)
+    return uses(m, args[1], "--all" in flags, "--text" in flags, options["--db"])
+
+
+if __name__ == "__main__":
+    try:
+        code = main(sys.argv[1:])
+        sys.stdout.flush()
+    except BrokenPipeError:   # | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        code = 0
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        print(f"felineos-map failed: {e}", file=sys.stderr)
+        code = 2
+    sys.exit(code)

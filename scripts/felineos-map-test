@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""felineos-map-test: does felineos-map find what it should? Takes under a minute, changes nothing here.
+
+1. `check` finds nothing broken in the repo as it is.
+2. It finds each connection that's broken on purpose in a copy, one for each kind of file.
+3. `uses` shows every line that names a program: what a plain text search finds, it may not leave out.
+4. It ends with the right status, and a circle (--all) doesn't keep it running.
+"""
+import concurrent.futures, os, re, shutil, subprocess, sys, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+MAP = ROOT + "/scripts/felineos-map"
+D, U = "packages/felineos-desktop/", "packages/felineos-desktop/files/usr/"
+SHARE, SYSTEM, LIVE = U + "share/felineos/", U + "lib/systemd/", "archiso/airootfs/"
+
+# What it is, the file, what's replaced in it (a pattern, once), by what, and what check must say about it.
+BREAKS = [
+    ("bash, in $(...)", U + "bin/felineos-theme", r"\$\(felineos-wallpaper path", "$(felineos-walpaper path", "starts felineos-walpaper"),
+    ("bash, a path from a variable", U + "bin/felineos-update", r'"\$PARTS/update\.py" "\$@"', '"$PARTS/updat.py" "$@"', "felineos/updat.py"),
+    ("bash, a menu table", U + "bin/felineos-settings", r"\|felineos-wifi", "|felineos-wify", "starts felineos-wify"),
+    ("bash, a QML function (qs ipc)", U + "bin/felineos-panel", "call panel open", "call panel opne", "panel opne"),
+    ("bash, after arch-chroot", LIVE + "usr/local/bin/felineos-install", "felineos-rollback snapshot-menu", "felineos-rollback snapshot-mneu", "felineos-rollback snapshot-mneu"),
+    ("Python in a heredoc", U + "bin/felineos-update", "from update import apart", "from update import apartt", "imports apartt"),
+    ("Python, a command", U + "lib/felineos/update.py", r'answer\("felineos-check-libs"', 'answer("felineos-check-lib"', "starts felineos-check-lib,"),
+    ("QML, a command", SHARE + "panel/shell.qml", r'\["felineos-powermode", "status"', '["felineos-powermod", "status"', "starts felineos-powermod,"),
+    ("QML, a subcommand", SHARE + "panel/shell.qml", r'"felineos-power", "logout"', '"felineos-power", "logotu"', "`felineos-power logotu`"),
+    ("Waybar, on-click", SHARE + "config/waybar/config.jsonc", r'"on-click": "felineos-wifi"', '"on-click": "felineos-wify"', "starts felineos-wify"),
+    ("Lua, a bind", SHARE + "config/hypr/hyprland.lua", r'exec_cmd\("felineos-settings"\)', 'exec_cmd("felineos-setings")', "starts felineos-setings"),
+    ("Lua, a variable", SHARE + "config/hypr/hyprland.lua", r'= "felineos-menu"', '= "felineos-mneu"', "starts felineos-mneu"),
+    ("hypridle", SHARE + "config/hypr/hypridle.conf", "on-timeout = felineos-idle dim", "on-timeout = felineos-idle dmi", "`felineos-idle dmi`"),
+    ("kitty, an include", D + "files/etc/xdg/kitty/kitty.conf", "config/kitty/colors.conf", "config/kitty/colours.conf", "kitty/colours.conf"),
+    ("unit, ExecStart", SYSTEM + "system/felineos-sleep-check.service", "ExecStart=/usr/bin/felineos-sleep-check", "ExecStart=/usr/bin/felineos-sleep-chek", "starts felineos-sleep-chek"),
+    ("unit, sh -c", SYSTEM + "system/felineos-sleep-check-failed.service", "/usr/bin/felineos-sleep-check --failed", "/usr/bin/felineos-slep-check --failed", "starts felineos-slep-check"),
+    ("unit, OnFailure", SYSTEM + "system/felineos-sleep-check.service", "OnFailure=felineos-sleep-check-failed", "OnFailure=felineos-sleep-check-faild", "felineos-sleep-check-faild.service"),
+    ("drop-in, Wants", SYSTEM + "user/hyprland-session.target.d/10-felineos.conf", "Wants=felineos-after-crash", "Wants=felineos-after-crsh", "felineos-after-crsh.service"),
+    ("pacman hook", U + "share/libalpm/hooks/felineos-snapshot-menu.hook", "Exec = /usr/bin/felineos-rollback", "Exec = /usr/bin/felineos-rolback", "starts felineos-rolback"),
+    (".desktop", U + "share/applications/felineos-welcome.desktop", "Exec=felineos-welcome", "Exec=felineos-welcom", "starts felineos-welcom,"),
+    ("polkit policy", U + "share/polkit-1/actions/org.felineos.rollback.policy", ">/usr/bin/felineos-rollback<", ">/usr/bin/felineos-rolback<", "/usr/bin/felineos-rolback"),
+    ("workflow", ".github/workflows/update-safety.yml", r"bash scripts/update-safety-check\.sh 1", "bash scripts/update-safty-check.sh 1", "scripts/update-safty-check.sh"),
+    ("PKGBUILD, backup", D + "PKGBUILD", "etc/xdg/mimeapps.list", "etc/xdg/mimeaps.list", "/etc/xdg/mimeaps.list"),
+    ("PKGBUILD, a missing dependency", D + "PKGBUILD", r"\bjq ", "", "program jq needs package jq"),
+    ("the ISO's packages", "archiso/packages.x86_64", "felineos-keyring", "felineos-keyrng", "felineos-keyrng"),
+    ("the ISO's file permissions", "archiso/profiledef.sh", r'\n.*"/usr/local/bin/felineos-install-gui".*', "", "felineos-install-gui can't be started"),
+    ("bash, a command in a variable", U + "bin/felineos-settings", 'cmd="felineos-theme refresh"', 'cmd="felineos-theem refresh"', "starts felineos-theem"),
+    ("a program renamed", U + "bin/felineos-lock", None, U + "bin/felineos-lokc", "starts felineos-lock,"),
+    ("a unit's link", LIVE + "etc/systemd/system/felineos-live-user.service", None, LIVE + "etc/systemd/system/felineos-live-usr.service", "links to /etc/systemd/system/felineos-live-user.service"),
+]
+
+
+def run(*args):
+    r = subprocess.run([sys.executable, "-I", MAP, *args], capture_output=True, text=True, timeout=60)
+    return r.returncode, r.stdout + r.stderr
+
+
+def copy(to):
+    names = subprocess.run(["git", "-c", "safe.directory=*", "-C", ROOT, "ls-files", "-z", "-co", "--exclude-standard"],
+                           capture_output=True, text=True, check=True).stdout.split("\0")
+    for f in filter(None, names):
+        if os.path.lexists(f"{ROOT}/{f}"):
+            os.makedirs(os.path.dirname(f"{to}/{f}"), exist_ok=True)
+            shutil.copy2(f"{ROOT}/{f}", f"{to}/{f}", follow_symlinks=False)
+    return to
+
+
+def package_data(folder):
+    """A small pacman folder, so that the result doesn't depend on this PC: every package we name, without
+    dependencies, and only jq and hyprlock have a program."""
+    names = {"base", "jq"}
+    for d in os.listdir(ROOT + "/packages"):
+        with open(f"{ROOT}/packages/{d}/PKGBUILD") as f:
+            depends = re.search(r"^depends=\((.*?)\)", re.sub("#.*", "", f.read()), re.M | re.S)
+        names |= set(re.findall(r"[\w.+-]+", depends[1]))
+    with open(ROOT + "/archiso/packages.x86_64") as f:
+        names |= {line.strip() for line in f if line.strip() and line[0] != "#"}
+    for n in names:
+        os.makedirs(f"{folder}/local/{n}-1-1")
+        with open(f"{folder}/local/{n}-1-1/desc", "w") as f:
+            f.write(f"%NAME%\n{n}\n\n")
+        with open(f"{folder}/local/{n}-1-1/files", "w") as f:
+            f.write(f"%FILES%\nusr/bin/{n}\n" if n in ("jq", "hyprlock") else "")
+    return folder
+
+
+def broken(case, folder, db):
+    what, file, old, new, expected = case
+    root = copy(tempfile.mkdtemp(dir=folder))
+    if old is None:
+        os.rename(f"{root}/{file}", f"{root}/{new}")
+    else:
+        with open(f"{root}/{file}") as f:
+            text, n = re.subn(old, lambda m: new, f.read(), count=1)
+        if not n:
+            return f"{what}: '{old}' isn't in {file} anymore: give this test another one"
+        with open(f"{root}/{file}", "w") as f:
+            f.write(text)
+    code, out = run("check", "--root", root, "--db", db)
+    found = [line for line in out.partition("\nNot sure:")[0].split("\n") if expected in line]
+    return None if code == 1 and found else f"{what}: not found (status {code})"
+
+
+def checked_for(folder, db):
+    """The code checks whether hyprlock is there: a missing dependency isn't surely broken, but it has to be said."""
+    root = copy(tempfile.mkdtemp(dir=folder))
+    with open(f"{root}/{D}PKGBUILD") as f:
+        text, n = re.subn(r"\bhyprlock ", "", f.read(), count=1)
+    with open(f"{root}/{D}PKGBUILD", "w") as f:
+        f.write(text)
+    code, out = run("check", "--root", root, "--db", db)
+    said = "hyprlock needs package hyprlock" in out.partition("\nNot sure:")[2]
+    return None if n and code == 0 and said else f"a missing dependency the code checks for: not said (status {code}, replaced {n})"
+
+
+def complete(program):
+    code, out = run("uses", program, "--text")
+    shown = {(f, n) for f, numbers in re.findall(r"^\s*(?:[a-z ]+? {2,})?([\w./@+-]+):([\d,]+)", out, re.M) for n in numbers.split(",")}
+    r = subprocess.run(["git", "-c", "safe.directory=*", "-C", ROOT, "grep", "-nIP", rf"(?<![\w-]){program}(?![\w-]|\.\w)"],
+                       capture_output=True, text=True)
+    lines = {tuple(line.split(":", 2)[:2]) for line in r.stdout.splitlines()}
+    lost = sorted(x for x in lines - shown if not x[0].endswith(("/bin/" + program, "felineos-map", "felineos-map-test")))
+    return f"uses {program}: leaves out {', '.join(':'.join(x) for x in lost[:5])}" if code or lost else None
+
+
+def status(expected, *args):
+    code, out = run(*args)
+    return None if code == expected else f"{' '.join(args)}: status {code}, not {expected}\n{out[:600]}"
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="felineos-map-test.") as folder:
+        db, empty = package_data(folder + "/db"), folder + "/empty"
+        os.mkdir(empty)
+        programs = sorted(p for p in os.listdir(f"{ROOT}/{U}bin"))
+        with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+            jobs = [pool.submit(broken, case, folder, db) for case in BREAKS]
+            jobs += [pool.submit(checked_for, folder, db)]
+            jobs += [pool.submit(complete, p) for p in programs]
+            jobs += [pool.submit(status, *a) for a in (
+                (0, "check"), (0, "check", "--db", db), (0, "check", "--db", empty), (2, "check", "--root", empty), (2, "chek"), (2,),
+                (0, "uses", "felineos-theme", "--all"), (0, "needs", "felineos-panel", "--all"),
+                (0, "path", "felineos-panel", "felineos-update"), (1, "uses", "felineos-nothing"))]
+            wrong = [w for j in jobs if (w := j.result())]
+    for w in wrong:
+        print("FAILED  " + w)
+    print(f"{len(jobs) - len(wrong)} of {len(jobs)} passed ({len(BREAKS)} connections broken on purpose, {len(programs)} programs compared "
+          "with a text search)")
+    return 1 if wrong else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
