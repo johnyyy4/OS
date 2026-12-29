@@ -93,9 +93,17 @@ part() {  # part /dev/nvme0n1 2 -> /dev/nvme0n1p2, part /dev/sda 2 -> /dev/sda2
     if [[ $1 =~ [0-9]$ ]]; then echo "${1}p$2"; else echo "$1$2"; fi
 }
 cleanup() {
-    local out
+    local out="" _
     swapoff -a 2>/dev/null || true
-    out=$(umount -R "$MNT" 2>&1) || true
+    # The gpg-agent that `pacstrap -K` leaves behind keeps $MNT busy: its socket is in there,
+    # because root has no /run/user/0 on the live USB. It needs a moment to end.
+    pkill -f "^gpg-agent --homedir $MNT/" || true
+    for _ in {1..10}; do
+        mountpoint -q "$MNT" || break
+        out=$(umount -R "$MNT" 2>&1) || true
+        mountpoint -q "$MNT" || break
+        sleep 0.5
+    done
     # Something still uses it. A restart unmounts it; write everything to the disk now,
     # in case the PC is just switched off.
     if mountpoint -q "$MNT"; then
@@ -314,7 +322,7 @@ check_erase() {
 # grub-mkconfig starts. If not, or if something was skipped, the user hears it at the end.
 other_systems_note() {
     local skipped how="You can still start it from the PC's own boot menu: switch the PC on and press F12, F11, F9 or Esc right away."
-    skipped=$(tail -c +"$(( $1 + 1 ))" "$LOG" | grep -E "^(Skipped |Can't read the EFI partition )" | head -n 5 || true)
+    skipped=$(tail -c +"$(( $1 + 1 ))" "$LOG" | grep -E "^(Skipped |Left out |Not listed: |Can't read the EFI partition |os-prober's entries are left out)" | head -n 5 || true)
     if ! grep -qE "felineos-loader-|osprober-" "$MNT/boot/grub/grub.cfg"; then
         note "Your other system wasn't found for the felineOS boot menu. It's still there, nothing of it was changed. $how"$'\n\n'"$skipped"
     elif [[ -n $skipped ]]; then

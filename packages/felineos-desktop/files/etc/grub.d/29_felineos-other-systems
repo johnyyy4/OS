@@ -94,8 +94,9 @@ surely_gone() {
     [[ -n $types ]] && ! grep -qE '(_member|^crypto_LUKS|^bcache|^BitLocker)$' <<<"$types"
 }
 
-# Windows's boot files carry the maker's name in UTF-16 (shim, which Microsoft only signed, doesn't).
-is_microsoft() { LC_ALL=C grep -qaP 'M\x00i\x00c\x00r\x00o\x00s\x00o\x00f\x00t\x00' "$1"; }
+# Windows's boot files carry their maker's full name in UTF-16. (Only "Microsoft" isn't enough:
+# other boot loaders have the path of Windows's loader in them.)
+is_microsoft() { LC_ALL=C grep -qaP 'M\x00i\x00c\x00r\x00o\x00s\x00o\x00f\x00t\x00 \x00C\x00o\x00r\x00p\x00o\x00r\x00a\x00t\x00i\x00o\x00n\x00' "$1"; }
 
 # The only Linux that os-prober sees on DEVICE's disk, if there's just one.
 only_linux() {
@@ -206,7 +207,8 @@ scan() {
     if [[ $sdboot == 0 ]]; then
         while IFS= read -r l; do
             d=${l##*/}
-            [[ $d =~ ^[A-Za-z0-9._+-]+$ && ${l%/*} =~ ^[A-Za-z0-9._+/\ -]+$ ]] || continue
+            [[ $d =~ ^[A-Za-z0-9._+-]+$ && ${l%/*} =~ ^[A-Za-z0-9._+/\ -]+$ ]] \
+                || { say "Skipped a file with an unusual name on $dev: $(clean "$d")"; continue; }
             if entry "$dev" "$uuid" "${l#"$top"}" "Linux (${d%.*})" gnu-linux; then listed+=("$l"); n=$((n + 1)); fi
         done < <(find "$efi" -mindepth 2 -maxdepth 2 -type f -size +0 -ipath '*/linux/*.efi' | sort)
     fi
@@ -225,14 +227,15 @@ scan() {
         [[ $sdboot == 1 ]] || entry "$dev" "$uuid" "${l#"$top"}" "$(sdboot_name "$top")" gnu-linux
     elif LC_ALL=C grep -qa 'Limine' "$l"; then
         entry "$dev" "$uuid" "${l#"$top"}" "Linux (Limine boot menu)" gnu-linux
-    elif (( ${#listed[@]} == 0 )) && { [[ $n == 0 ]] || ! is_microsoft "$l"; }; then
-        # (Next to Windows this file is mostly Windows's own copy.)
+    elif (( n > 0 )) && is_microsoft "$l"; then
+        say "${l#"$top"} on $dev is Windows's own copy"
+    elif (( ${#listed[@]} == 0 )); then
         if [[ -n $(grub_uuid "${l%/*}") ]] && ! blkid -U "$(grub_uuid "${l%/*}")" >/dev/null 2>&1 && surely_gone "${l%/*}"; then
             say "Left out ${l#"$top"} on $dev: its system wasn't found (deleted, or on a drive that isn't connected)"
             return 0
         fi
         entry "$dev" "$uuid" "${l#"$top"}" "${only:-Other system on ${dev#/dev/}}" gnu-linux
-    elif (( ${#listed[@]} )); then
+    else
         say "Not listed: ${l#"$top"} on $dev differs from the boot loaders above"
     fi
 }
