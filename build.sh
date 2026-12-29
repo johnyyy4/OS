@@ -9,6 +9,7 @@
 #   4. Check that every program in the ISO can start (felineos-check-libs): Arch
 #      is a rolling release, and an ISO built while a library update is only half
 #      published ships broken programs (2026-12-07: fuzzel, i.e. every menu).
+#      Also that the icon font is in its font cache.
 #   5. Check that the ISO fits on GitHub (at most 2 GiB per file)
 set -euo pipefail
 
@@ -63,6 +64,21 @@ if ! python3 -I packages/felineos-desktop/files/usr/bin/felineos-check-libs work
     echo "NOT USABLE: programs in this ISO can't start (see above), so it was renamed to" >&2
     echo "  $iso.broken" >&2
     echo "Don't write it to a USB stick. Arch fixes these within hours: build again later." >&2
+    exit 1
+fi
+
+# --- Are the icons in the font cache? -------------------------------------------
+# The live system trusts that cache: with fonts missing in it, the desktop shows boxes
+# instead of icons (zz-font-cache.hook). Read what's in it: a font search on this copy
+# would scan the fonts again and say all is well.
+if ! cached=$(chroot work/x86_64/airootfs /bin/sh -c 'fc-cat /var/cache/fontconfig/*.cache-*') \
+    || [[ $cached != *JetBrainsMonoNerdFont-Regular.ttf* ]]; then
+    mv "$iso" "$iso.broken"
+    rm -rf work "$ROOT/build"
+    chown -R "$SUDO_UID:$SUDO_GID" out repo
+    echo >&2
+    echo "NOT USABLE: the icon font isn't in this ISO's font cache, so the desktop would show" >&2
+    echo "boxes instead of icons. The ISO was renamed to $iso.broken" >&2
     exit 1
 fi
 

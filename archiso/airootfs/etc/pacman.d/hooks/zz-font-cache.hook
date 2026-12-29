@@ -1,0 +1,16 @@
+# remove from airootfs!
+# fontconfig makes its cache as soon as it's installed, with only the fonts that are there by
+# then. While an ISO is built all dates are the same (SOURCE_DATE_EPOCH), so fontconfig's own
+# hook takes that half cache for up to date, and the live desktop had boxes instead of icons
+# (2026-12-29). So: scan everything again at the end.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = *
+
+[Action]
+Description = Making the font cache again, with all fonts...
+When = PostTransaction
+Depends = fontconfig
+Exec = /usr/bin/fc-cache -rs
