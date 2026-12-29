@@ -17,7 +17,7 @@ Last, it checks that every program in the ISO can start (`felineos-check-libs`).
 ## Testing in a VM
 Boot the ISO in QEMU/virt-manager with **UEFI, Secure Boot off**. archiso images aren't signed for Secure Boot.
 Hyprland needs 3D acceleration: use a **Virtio** video device with **3D acceleration** on, and Spice display with **OpenGL** on.
-To test dual boot, install Windows 11 in a UEFI VM first (no TPM needed if you bypass its checks), shrink C:, then install felineOS "next to Windows".
+To test dual boot, install Windows 11 in a UEFI VM first (no TPM needed if you bypass its checks), shrink C:, then install felineOS "next to Windows". For another Linux, attach its cloud image (enlarged, so there's free space after it) as the disk. The other systems get into the boot menu through `/etc/grub.d/29_felineos-other-systems` (package felineos-desktop): one entry per boot loader found on the EFI partitions, os-prober's entries in a submenu. In a VM give every disk a `<boot order>`: the firmware doesn't show GRUB the others.
 
 The live system logs in as user `feline` (password `feline`, shown on the lock screen; sudo needs no password) and starts Hyprland. It has a password because hyprlock hangs on accounts without one.
 In the background it guesses the timezone from your public IP (ipapi.co, fallback ip-api.com), retrying for 5 minutes so you have time to join Wi-Fi; offline it stays on UTC.

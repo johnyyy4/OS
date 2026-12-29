@@ -103,9 +103,14 @@ ShellRoot {
         const has = t => d.parts.some(p => p.fstype === t)
         if (has("ntfs") || has("BitLocker")) return "Windows"
         if (d.parts.some(p => p.label === "felineOS")) return "felineOS"
-        if (has("btrfs") || has("ext4") || has("xfs")) return "Linux"
+        if (["btrfs", "ext4", "xfs", "f2fs", "crypto_LUKS", "LVM2_member"].some(has)) return "Linux"
         return d.parts.length + (d.parts.length === 1 ? " partition" : " partitions")
     }
+    // The system(s) felineOS goes next to, for the texts. NTFS counts as Windows: then the
+    // advice for Windows is shown, also if it's only a data partition.
+    readonly property bool nextToWindows: !!diskInfo && diskInfo.parts.some(p => p.fstype === "ntfs" || p.fstype === "BitLocker")
+    readonly property bool nextToLinux: !!diskInfo && diskInfo.parts.some(p => ["btrfs", "ext4", "xfs", "f2fs", "crypto_LUKS", "LVM2_member"].includes(p.fstype))
+    readonly property string other: nextToWindows && nextToLinux ? "Windows and Linux" : nextToWindows ? "Windows" : nextToLinux ? "your other Linux" : "your other system"
     function nl(s) { return (s || "").replace(/\\n/g, "\n") }
 
     function usernameProblem() {
@@ -655,10 +660,10 @@ ShellRoot {
                     visible: root.diskInfo !== null
                     Choice {
                         width: (parent.width - 14) / 2
-                        icon: "󰍺"; title: "Next to Windows"
+                        icon: "󰍺"; title: "Next to " + root.other
                         text: root.diskInfo && root.diskInfo.alongside_problem
                               ? root.nl(root.diskInfo.alongside_problem).split("\n")[0]
-                              : "Keeps Windows and your files. Pick the system at each start."
+                              : "Keeps " + root.other + " and your files. Pick the system at each start."
                         enabled: !!(root.diskInfo && !root.diskInfo.alongside_problem)
                         selected: root.mode === "alongside"
                         onPicked: root.mode = "alongside"
@@ -712,14 +717,15 @@ ShellRoot {
                         Tick {
                             width: parent.width
                             checked: root.alongConfirmed
-                            text: "I backed up my important files, turned off Fast Startup in Windows and shut Windows down (not hibernated)."
+                            text: root.nextToWindows ? "I backed up my important files, turned off Fast Startup in Windows and shut Windows down (not hibernated)."
+                                                     : "I backed up my important files and shut the other system down (not hibernated)."
                             onToggled: root.alongConfirmed = !root.alongConfirmed
                         }
                     }
                 }
                 Help {
                     text: root.mode === "alongside"
-                          ? "Dual boot: felineOS goes into the empty space next to Windows. At every start a menu lets you pick felineOS or Windows. Windows' \"Fast Startup\" locks the disk, so it has to be off."
+                          ? "Dual boot: felineOS goes into the empty space next to " + root.other + ". At every start a menu lets you pick the system." + (root.nextToWindows ? " Windows' \"Fast Startup\" locks the disk, so it has to be off." : "")
                           : "felineOS uses btrfs: before every update it takes a snapshot, a copy of the system you can go back to from the boot menu if an update breaks something."
                 }
             }
@@ -801,7 +807,7 @@ ShellRoot {
                         spacing: 6
                         Repeater {
                             model: [
-                                { k: "Install", v: root.mode === "erase" ? "Erase the whole disk" : "Next to Windows" },
+                                { k: "Install", v: root.mode === "erase" ? "Erase the whole disk" : "Next to " + root.other },
                                 { k: "Disk", v: root.diskInfo ? (root.diskInfo.model ? root.diskInfo.model + " (" + root.disk + ")" : root.disk) +
                                       (root.mode === "erase" ? ": EVERYTHING ON IT IS DELETED" : ": new " + (root.sizeGib > 0 && !root.beginner ? root.sizeGib + " GB" : root.size(root.diskInfo.free)) + " partition, the rest is kept") : "" },
                                 { k: "Keyboard", v: root.kbName + (root.kb2 ? " + " + root.kb2.toUpperCase() : "") },
@@ -955,7 +961,7 @@ ShellRoot {
                         width: parent.width
                         visible: !!(root.done && root.done.mode === "alongside")
                         Txt { width: parent.width; wrapMode: Text.Wrap; font.pixelSize: 12; color: root.c.subtext
-                              text: "At every start the felineOS boot menu lists Windows too. If Windows shows the wrong time afterwards, run this in a Windows admin terminal:\nreg add HKLM\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation /v RealTimeIsUniversal /d 1 /t REG_DWORD /f" }
+                              text: "At every start the felineOS boot menu lets you pick felineOS or " + root.other + ". The PC's own boot menu (often F12) works too." + (!root.nextToWindows ? "" : " If Windows shows the wrong time afterwards, run this in a Windows admin terminal:\nreg add HKLM\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation /v RealTimeIsUniversal /d 1 /t REG_DWORD /f") }
                     }
                     Card {
                         width: parent.width

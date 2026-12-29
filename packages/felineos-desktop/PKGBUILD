@@ -51,8 +51,8 @@ package() {
     set -o pipefail
     find . -type f -print0 | while IFS= read -r -d '' f; do
         case $f in
-            ./usr/bin/*) install -Dm755 "$f" "$pkgdir/${f#./}" ;;
-            *)           install -Dm644 "$f" "$pkgdir/${f#./}" ;;
+            ./usr/bin/*|./etc/grub.d/*) install -Dm755 "$f" "$pkgdir/${f#./}" ;;
+            *)                          install -Dm644 "$f" "$pkgdir/${f#./}" ;;
         esac
     done
 

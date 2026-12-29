@@ -1,0 +1,304 @@
+#!/usr/bin/bash
+# felineOS: the other systems on this PC in the boot menu (dual boot).
+#
+# Each system is started with its own boot loader from the EFI partition. So its kernel
+# updates, encryption, btrfs subvolumes and kernels on the EFI partition are its own
+# business, and the entry keeps working. (os-prober copies the kernel's name and options
+# at this moment instead: that breaks at the other system's next update, and it doesn't
+# find encrypted systems at all.)
+#
+# Runs in grub-mkconfig. In /etc/default/grub:
+#   GRUB_FELINEOS_OTHER_SYSTEMS=true   on; what os-prober finds goes into a submenu
+#                                      (felineos-install sets it, with GRUB_DISABLE_OS_PROBER=true)
+#   GRUB_FELINEOS_OTHER_SYSTEMS=false  off
+#   not set                            on if GRUB_DISABLE_OS_PROBER=false (then 30_os-prober
+#                                      adds its own entries below these)
+#   GRUB_FELINEOS_OWN_FALLBACK=true    EFI/BOOT/BOOTX64.EFI on our EFI partition is felineOS's
+#                                      (felineos-install sets it when it puts it there)
+# It only reads the other systems. Whatever goes wrong here: felineOS's own entries stay.
+
+LIB=${pkgdatadir:-/usr/share/grub}/grub-mkconfig_lib
+[[ -r $LIB ]] || exit 0
+# shellcheck source=/dev/null
+. "$LIB"
+
+ESP_TYPE='c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
+# In a system's folder: the first of these is its boot loader (shim starts the one next to it).
+LOADERS=(shimx64.efi shim.efi grubx64.efi grub.efi systemd-bootx64.efi refind_x64.efi
+         limine_x64.efi limine.efi steamcl.efi elilo.efi)
+
+say() { printf '%s\n' "$*" >&2; }
+
+# (grub-mkconfig only passes on the settings it knows.)
+setting() { (. /etc/default/grub >/dev/null 2>&1; printf '%s' "${!1:-}"); }
+wanted=$(setting GRUB_FELINEOS_OTHER_SYSTEMS)
+own_fallback=$(setting GRUB_FELINEOS_OWN_FALLBACK)
+case $wanted in
+    true)  ;;
+    "")    [[ ${GRUB_DISABLE_OS_PROBER:-} == false ]] || exit 0 ;;
+    *)     exit 0 ;;
+esac
+[[ -d /sys/firmware/efi ]] || say "Not started in UEFI mode: no boot loaders of other systems in the menu."
+
+tmp=$(mktemp -d) || exit 0
+# What this script prints becomes the boot menu, and one odd line breaks all of it (mount
+# prints some warnings to stdout). So only checked entries go there, through >&3.
+exec 3>&1 1>&2
+trap 'mountpoint -q "$tmp/esp" && umount "$tmp/esp"; rm -f -- "$tmp/found" "$tmp/more"; rmdir "$tmp/esp" "$tmp" 2>/dev/null' EXIT
+mkdir "$tmp/esp"
+
+# What os-prober calls the systems: "/dev/sda2:Linux Mint 22 (22):LinuxMint:linux"
+found=""
+if command -v os-prober >/dev/null; then found=$(os-prober 2>/dev/null); fi
+
+# A name for the menu: one line, nothing odd, not too long.
+clean() { printf '%s' "$1" | LC_ALL=C tr -cd ' -~' | sed 's/  */ /g; s/^ //; s/ $//' | cut -c1-60; }
+
+# The name of the folder on the EFI partition, for people.
+folder_name() {
+    case ${1,,} in
+        ubuntu) echo "Ubuntu / Linux Mint" ;;   # (Mint, Zorin and others use Ubuntu's folder)
+        linuxmint) echo "Linux Mint" ;;
+        fedora) echo "Fedora" ;;
+        debian) echo "Debian" ;;
+        opensuse|sled|sles) echo "openSUSE" ;;
+        manjaro) echo "Manjaro" ;;
+        endeavouros*) echo "EndeavourOS" ;;
+        cachyos*) echo "CachyOS" ;;
+        arch|archlinux) echo "Arch Linux" ;;
+        grub) echo "Linux" ;;
+        gentoo) echo "Gentoo" ;;
+        nixos*) echo "NixOS" ;;
+        kali) echo "Kali Linux" ;;
+        steamos) echo "SteamOS" ;;
+        felineos) echo "felineOS" ;;
+        refind) echo "rEFInd boot menu" ;;
+        limine) echo "Limine boot menu" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# The partition that GRUB's small grub.cfg next to a loader points to (Debian, Ubuntu, Mint,
+# Fedora, openSUSE): "search.fs_uuid UUID root" or "search ... --fs-uuid ... UUID".
+grub_uuid() {
+    [[ -f $1/grub.cfg ]] || return 0
+    LC_ALL=C grep -m1 -E '^[[:space:]]*search' "$1/grub.cfg" 2>/dev/null \
+        | grep -oE '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}' | head -n1
+}
+
+# Is the system behind this grub.cfg surely deleted? Only if nothing locked or switched off
+# can hold it: a partition inside LUKS, LVM or RAID isn't visible from here.
+surely_gone() {
+    ! LC_ALL=C grep -qE 'cryptomount|lvmid/|lvm/|mduuid/' "$1/grub.cfg" || return 1
+    local types; types=$(lsblk -nro FSTYPE 2>/dev/null) || return 1
+    [[ -n $types ]] && ! grep -qE '(_member|^crypto_LUKS|^bcache|^BitLocker)$' <<<"$types"
+}
+
+# Windows's boot files carry the maker's name in UTF-16 (shim, which Microsoft only signed, doesn't).
+is_microsoft() { LC_ALL=C grep -qaP 'M\x00i\x00c\x00r\x00o\x00s\x00o\x00f\x00t\x00' "$1"; }
+
+# The only Linux that os-prober sees on DEVICE's disk, if there's just one.
+only_linux() {
+    local disk part name rest kind names=()
+    disk=$(lsblk -dnpo PKNAME "$1" 2>/dev/null | head -n1); [[ -n $disk ]] || return 0
+    while IFS=: read -r part name rest kind _; do
+        [[ $kind == linux && $(lsblk -dnpo PKNAME "${part%%@*}" 2>/dev/null | head -n1) == "$disk" ]] && names+=("$name")
+    done <<<"$found"
+    if (( ${#names[@]} == 1 )); then printf '%s' "${names[0]}"; fi
+}
+
+# systemd-boot: the names of the systems in its own menu, "Arch Linux, Pop!_OS".
+sdboot_name() {
+    local f names
+    names=$(for f in "$1"/loader/entries/*.conf; do
+        [[ -f $f ]] && LC_ALL=C sed -n 's/^title[[:space:]]\{1,\}//p' "$f" | head -n1
+    done | sed 's/ *(.*//' | sort -u | head -n3 | paste -sd, | sed 's/,/, /g')
+    echo "${names:-Linux}"
+}
+
+entries=0
+declare -A used=()
+# entry DEVICE UUID PATH-ON-THE-PARTITION NAME CLASS
+entry() {
+    local dev=$1 uuid=$2 path=$3 name class=$5 id access
+    access=$(prepare_grub_to_access_device "$dev")
+    # (Without this GRUB would look for the file on felineOS's own partition.)
+    [[ $access == *root* && $access == *"$uuid"* ]] || { say "Skipped $path on $dev: GRUB can't find that partition"; return 1; }
+    name=$(clean "$4"); [[ -n $name ]] || name=Linux
+    # Two with the same name: say where each one is.
+    [[ -z ${used[$name]:-} ]] || name+=" (on ${dev#/dev/}, ${path#/EFI/})"
+    used[$name]=1
+    id="felineos-loader-$uuid-$(printf '%s' "$path" | LC_ALL=C tr -c 'A-Za-z0-9\n' _)"
+    say "Found $name on $dev ($path)"
+    echo "if [ \"\$grub_platform\" = \"efi\" ]; then"
+    echo "menuentry '$(printf '%s' "$name" | grub_quote)' --class $class --class os \$menuentry_id_option '$id' {"
+    save_default_entry | grub_add_tab
+    printf '%s\n' "$access" | grub_add_tab
+    echo "	chainloader '$path'"
+    echo "}"
+    echo "fi"
+    entries=$((entries + 1))
+}
+
+# scan DEVICE UUID OURS: all systems on the EFI partition that's mounted in $tmp/esp
+scan() {
+    local dev=$1 uuid=$2 ours=$3 top=$tmp/esp efi dir d l loader name sys sysdev class n=0 sdboot=0 same
+    efi=$(find "$top" -mindepth 1 -maxdepth 1 -type d -iname efi -print -quit)
+    [[ -n $efi ]] || return 0
+    local base=/${efi##*/} listed=() systems=0 only first
+    # How many Linux loaders are there? With one, and one Linux on the disk, they belong together.
+    for dir in "$efi"/*/; do
+        [[ -d $dir ]] || continue
+        d=${dir%/}; d=${d##*/}
+        [[ ${d,,} =~ ^(boot|linux|microsoft|felineos)$ ]] && continue
+        [[ -z $(find "$dir" -mindepth 1 -maxdepth 1 -type f -iname '*.efi' -print -quit) ]] || systems=$((systems + 1))
+    done
+    only=$(only_linux "$dev")
+
+    for dir in "$efi"/*/; do
+        [[ -d $dir ]] || continue
+        dir=${dir%/}; d=${dir##*/}
+        # (Goes into the menu's code: nothing but plain names.)
+        [[ $d =~ ^[A-Za-z0-9._+\ -]+$ ]] || { say "Skipped a folder with an unusual name on $dev: $(clean "$d")"; continue; }
+        case ${d,,} in
+            boot|linux) continue ;;                     # below
+            felineos) [[ $ours == 1 ]] && continue ;;   # this system
+            microsoft)
+                l=$(find "$dir" -mindepth 2 -maxdepth 2 -ipath '*/boot/bootmgfw.efi' -print -quit)
+                [[ -n $l ]] || continue
+                if entry "$dev" "$uuid" "${l#"$top"}" "Windows" windows; then n=$((n + 1)); fi
+                continue ;;
+        esac
+        loader=""
+        for l in "${LOADERS[@]}"; do
+            loader=$(find "$dir" -mindepth 1 -maxdepth 1 -type f -size +0 -iname "$l" -print -quit)
+            [[ -z $loader ]] || break
+        done
+        if [[ -z $loader ]]; then
+            [[ -z $(find "$dir" -mindepth 1 -maxdepth 1 -type f -iname '*.efi' -print -quit) ]] \
+                || say "Skipped $base/$d on $dev: no boot loader that felineOS knows"
+            continue
+        fi
+
+        name="" sysdev="" class=$(printf '%s' "${d,,}" | LC_ALL=C tr -c 'a-z0-9\n' _)
+        if [[ ${loader,,} == *systemd-bootx64.efi ]]; then
+            name=$(sdboot_name "$top"); sdboot=1 class=gnu-linux
+        else
+            sys=$(grub_uuid "$dir")
+            if [[ -n $sys ]]; then
+                # Its partition is gone: a folder left over from a deleted system.
+                if ! sysdev=$(blkid -U "$sys" 2>/dev/null); then
+                    if surely_gone "$dir"; then say "Left out $base/$d on $dev: its system wasn't found (deleted, or on a drive that isn't connected)"; continue; fi
+                    say "The system of $base/$d on $dev isn't visible (encrypted?): added anyway"
+                fi
+                [[ -z $sysdev ]] || name=$(awk -F: -v d="$sysdev" '$1 == d {print $2; exit}' <<<"$found")
+            fi
+            if [[ -z $name && -n $only && $systems == 1 ]]; then
+                first=${only%% *} first=${first,,}   # "ubuntu" can be Mint, "grub" anything
+                if [[ ${d,,} =~ ^(ubuntu|grub)$ || ${d,,} == *"$first"* ]]; then name=$only; fi
+            fi
+            [[ -n $name ]] || name=$(folder_name "$d")
+        fi
+        if entry "$dev" "$uuid" "${loader#"$top"}" "$name" "$class"; then listed+=("$loader"); n=$((n + 1)); fi
+    done
+
+    # Unified kernels (EFI/Linux/*.efi) start by themselves; systemd-boot lists them already.
+    if [[ $sdboot == 0 ]]; then
+        while IFS= read -r l; do
+            d=${l##*/}
+            [[ $d =~ ^[A-Za-z0-9._+-]+$ && ${l%/*} =~ ^[A-Za-z0-9._+/\ -]+$ ]] || continue
+            if entry "$dev" "$uuid" "${l#"$top"}" "Linux (${d%.*})" gnu-linux; then listed+=("$l"); n=$((n + 1)); fi
+        done < <(find "$efi" -mindepth 2 -maxdepth 2 -type f -size +0 -ipath '*/linux/*.efi' | sort)
+    fi
+
+    # The fallback EFI/BOOT/BOOTX64.EFI: mostly a second copy of one of those. It counts
+    # if it's the only loader there, and not the one that felineos-install puts there.
+    l=$(find "$efi" -mindepth 2 -maxdepth 2 -type f -size +0 -ipath '*/boot/bootx64.efi' -print -quit)
+    [[ -n $l ]] || return 0
+    if [[ $ours == 1 ]]; then
+        [[ $own_fallback != true ]] || return 0
+        same=$(find "$efi" -mindepth 2 -maxdepth 2 -type f -ipath '*/felineos/grubx64.efi' -print -quit)
+        [[ -z $same ]] || ! cmp -s "$same" "$l" || return 0
+    fi
+    for same in "${listed[@]}"; do ! cmp -s "$same" "$l" || return 0; done
+    if LC_ALL=C grep -qaE 'LoaderInfo: systemd-boot' "$l"; then
+        [[ $sdboot == 1 ]] || entry "$dev" "$uuid" "${l#"$top"}" "$(sdboot_name "$top")" gnu-linux
+    elif LC_ALL=C grep -qa 'Limine' "$l"; then
+        entry "$dev" "$uuid" "${l#"$top"}" "Linux (Limine boot menu)" gnu-linux
+    elif (( ${#listed[@]} == 0 )) && { [[ $n == 0 ]] || ! is_microsoft "$l"; }; then
+        # (Next to Windows this file is mostly Windows's own copy.)
+        if [[ -n $(grub_uuid "${l%/*}") ]] && ! blkid -U "$(grub_uuid "${l%/*}")" >/dev/null 2>&1 && surely_gone "${l%/*}"; then
+            say "Left out ${l#"$top"} on $dev: its system wasn't found (deleted, or on a drive that isn't connected)"
+            return 0
+        fi
+        entry "$dev" "$uuid" "${l#"$top"}" "${only:-Other system on ${dev#/dev/}}" gnu-linux
+    elif (( ${#listed[@]} )); then
+        say "Not listed: ${l#"$top"} on $dev differs from the boot loaders above"
+    fi
+}
+
+# --- all EFI partitions of the built-in disks (and of the disk felineOS is on) ---
+esps() {
+    local dev type disk
+    lsblk -lnpo NAME,PARTTYPE 2>/dev/null | while read -r dev type; do
+        [[ ${type,,} == "$ESP_TYPE" || $type == 0xef ]] || continue
+        disk=$(lsblk -dnpo PKNAME "$dev" 2>/dev/null | head -n1)
+        [[ -n $disk ]] || disk=$dev   # (RAID and multipath: lsblk names no disk)
+        # A USB stick or drive isn't always there (and while installing it's the live USB).
+        if [[ $disk != "$own_disk" ]]; then
+            [[ $(lsblk -dnro RM "$disk") == 0 && $(lsblk -dnro TRAN "$disk") != usb ]] \
+                || { say "Not looked at: $dev is on a USB or removable drive"; continue; }
+        fi
+        echo "$dev"
+    done
+}
+
+own_esp=$(findmnt -vno SOURCE --mountpoint /efi 2>/dev/null | tail -n1)
+own_disk=""
+[[ -z $own_esp ]] || own_disk=$(lsblk -dnpo PKNAME "$own_esp" 2>/dev/null | head -n1)
+
+while IFS= read -r dev; do
+    uuid=$(blkid -o value -s UUID "$dev" 2>/dev/null)
+    [[ -n $uuid ]] || { say "Skipped the EFI partition $dev: it has no ID"; continue; }
+    if ! mount -t vfat -o ro,nosuid,nodev,noexec "$dev" "$tmp/esp" >/dev/null 2>&1; then
+        # Mounted already with other options: look at it there.
+        at=$(findmnt -fnvo TARGET --source "$dev" 2>/dev/null)
+        if [[ -z $at ]] || ! mount --bind "$at" "$tmp/esp" >/dev/null 2>&1; then
+            say "Can't read the EFI partition $dev"; continue
+        fi
+        mount -o remount,bind,ro "$tmp/esp" >/dev/null 2>&1
+    fi
+    ours=0; [[ $dev != "$own_esp" ]] || ours=1
+    # In one piece or not at all: half an entry would break the whole menu.
+    scan "$dev" "$uuid" "$ours" > "$tmp/found"
+    if [[ ! -s $tmp/found ]]; then
+        :   # no other system here (and the check fails for an empty file)
+    elif "${grub_script_check:-grub-script-check}" "$tmp/found" 2>/dev/null; then
+        cat "$tmp/found" >&3
+    else
+        say "Skipped the systems on $dev: GRUB can't read their entries"
+    fi
+    umount "$tmp/esp" || { say "Skipped the EFI partitions after $dev: it can't be unmounted"; break; }
+done < <(esps)
+
+# --- what os-prober finds: old BIOS-style systems and direct starts, as a second way ---
+if [[ $wanted == true && -x /etc/grub.d/30_os-prober ]]; then
+    # It copies the other systems' kernel options as they are: something odd in there must
+    # not break the whole menu.
+    if ! more=$(GRUB_DISABLE_OS_PROBER=false /etc/grub.d/30_os-prober); then
+        say "os-prober's entries are left out: it failed"
+    elif [[ $more == *menuentry* ]]; then
+        if (( entries > 0 )); then
+            more="submenu 'Other ways to start the other systems' --class os \$menuentry_id_option 'felineos-os-prober' {
+$(printf '%s\n' "$more" | grub_add_tab)
+}"
+        fi
+        printf '%s\n' "$more" > "$tmp/more"
+        if "${grub_script_check:-grub-script-check}" "$tmp/more" 2>/dev/null; then
+            cat "$tmp/more" >&3
+        else
+            say "os-prober's entries are left out: GRUB can't read them"
+        fi
+    fi
+fi
+exit 0

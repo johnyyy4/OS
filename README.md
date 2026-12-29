@@ -2,13 +2,13 @@
 
 An Arch-based Linux distro focused on cats, gaming, built to be lightweight and easy to rice
 
-**Status:** early alpha. Boots, installs (also next to Windows) and runs Steam; tested in VMs and on one laptop. Expect bugs, and back up your data before installing next to another OS.
+**Status:** early alpha. Boots, installs (also next to Windows or another Linux) and runs Steam; tested in VMs and on one laptop. Expect bugs, and back up your data before installing next to another OS.
 
 ## Roadmap
 1. **Base ISO**: boots, felineOS branding, reproducible build 
 2. **Gaming base**: Steam, Proton, gamescope, MangoHud, GameMode, AMD/Intel drivers
 3. **Desktop**: Hyprland (Wayland) with a default felineOS rice and cat-themed color themes (Forest (default), Tabby, Tuxedo)
-4. **Installer**: graphical felineOS installer on the live ISO ("Install felineOS" in the app menu), whole disk or next to Windows; text installer as a backup
+4. **Installer**: graphical felineOS installer on the live ISO ("Install felineOS" in the app menu), whole disk or next to Windows or another Linux; text installer as a backup
 5. **Later**: Steam console mode, NVIDIA support, disk encryption
 
 ## Download
@@ -41,7 +41,7 @@ On Windows: `certutil -hashfile felineos-....iso SHA256` and compare with the `.
 Boot the live USB, then open **Install felineOS** from the app menu (Super+Space). The installer first asks how much help you want:
 
 - **I'm new to Linux**: every step explains what it means.
-- **I know what I'm doing**: compact steps, plus the size of the felineOS partition (next to Windows), extra packages from the Arch repos, and the option to leave out the gaming set (Steam, Proton tools, GameMode, MangoHud).
+- **I know what I'm doing**: compact steps, plus the size of the felineOS partition (next to another system), extra packages from the Arch repos, and the option to leave out the gaming set (Steam, Proton tools, GameMode, MangoHud).
 
 Then: internet (Wi-Fi if needed), keyboard layout (every layout and variant, guessed from your location, with a box to try it and an optional second layout switched with Alt+Shift), disk, account, and a summary where you can change the timezone. Nothing on the disk changes until you press Install (erasing a disk takes two clicks). The install page shows the progress, tips and, if you want, the details.
 
@@ -50,7 +50,10 @@ Then: internet (Wi-Fi if needed), keyboard layout (every layout and variant, gue
 Install types:
 
 - **Erase a whole disk**: felineOS gets the whole disk.
-- **Next to Windows (dual boot)**, UEFI + GPT only: felineOS goes into the disk's largest free space and shares the existing EFI partition (never formatted); Windows appears in the felineOS boot menu. First shrink Windows in Disk Management (at least 32 GB, leave it "Unallocated"), turn off Fast Startup, and suspend BitLocker if it's on.
+- **Next to Windows or another Linux (dual boot)**, UEFI + GPT only: felineOS goes into the disk's largest free space and shares the existing EFI partition (never formatted). The other systems appear in the felineOS boot menu and start with their own boot loader, so their updates don't break the entry. First make at least 32 GB of free space:
+  - Windows: shrink it in Disk Management (leave the space "Unallocated"), turn off Fast Startup, and suspend BitLocker if it's on.
+  - Linux: shrink its partition with GParted from a live USB (leave the space "unallocated").
+  - Tested in VMs with Arch, Debian, Fedora, openSUSE and Ubuntu. Others that use GRUB, systemd-boot or Limine should work too. After adding or removing another system: `sudo grub-mkconfig -o /boot/grub/grub.cfg`.
 
 On a UEFI PC, felineOS then comes first in the PC's own list of systems to start; the other systems stay in it. If your PC doesn't accept that, the installer says at the end what to do.
 

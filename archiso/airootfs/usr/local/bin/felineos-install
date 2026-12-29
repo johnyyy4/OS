@@ -20,7 +20,8 @@
 #      erase:     wipes the disk: GPT with BIOS-boot (1 MiB) + EFI (512 MiB) + btrfs (rest)
 #      alongside: (UEFI + GPT only) btrfs in the largest free space (all of it, or
 #                 a chosen size); reuses the disk's existing EFI partition (never
-#                 formats it); other OSes (Windows) are added to the GRUB menu by os-prober
+#                 formats it); the other systems (Windows, Linux) get into the GRUB menu with
+#                 their own boot loaders (felineos-desktop: /etc/grub.d/29_felineos-other-systems)
 #   3. btrfs subvolumes @ @home @log @pkg @snapshots, zstd compression
 #   4. ranks fast mirrors (reflector), then pacstrap: Arch base, linux-zen + linux-lts, felineOS packages from [felineos]
 #   5. Configures: locale, timezone, user, sudo, GRUB (+ bootable snapshots),
@@ -309,11 +310,24 @@ check_erase() {
     if maybe_live "$1"; then ERASE_PROBLEM=$LIVE_NOT_FOUND; fi
 }
 
-# Installing next to another OS on DISK: sets ESP, FREE_BYTES, BITLOCKER (0/1)
+# Next to another system: is it really in the boot menu? $1: where the log of the last
+# grub-mkconfig starts. If not, or if something was skipped, the user hears it at the end.
+other_systems_note() {
+    local skipped how="You can still start it from the PC's own boot menu: switch the PC on and press F12, F11, F9 or Esc right away."
+    skipped=$(tail -c +"$(( $1 + 1 ))" "$LOG" | grep -E "^(Skipped |Can't read the EFI partition )" | head -n 5 || true)
+    if ! grep -qE "felineos-loader-|osprober-" "$MNT/boot/grub/grub.cfg"; then
+        note "Your other system wasn't found for the felineOS boot menu. It's still there, nothing of it was changed. $how"$'\n\n'"$skipped"
+    elif [[ -n $skipped ]]; then
+        note "One of your other systems may be missing in the felineOS boot menu. $how"$'\n\n'"$skipped"
+    fi
+    return 0
+}
+
+# Installing next to another OS on DISK: sets ESP, FREE_BYTES, BITLOCKER, HAS_WINDOWS (0/1)
 # and ALONG_PROBLEM ("" = fine).
 check_alongside() {
     local disk=$1 esp_tmp esp_free ss first last fstypes
-    ESP="" FREE_BYTES=0 BITLOCKER=0 ALONG_PROBLEM=""
+    ESP="" FREE_BYTES=0 BITLOCKER=0 HAS_WINDOWS=0 ALONG_PROBLEM=""
     if maybe_live "$disk"; then ALONG_PROBLEM=$LIVE_NOT_FOUND; return; fi
     if [[ $BOOTMODE != uefi ]]; then
         ALONG_PROBLEM="This PC started the live USB in old BIOS mode: installing next to another OS needs UEFI mode."
@@ -329,10 +343,10 @@ check_alongside() {
         ALONG_PROBLEM="$disk doesn't use a GPT partition table (it's an old MBR disk), so dual boot isn't supported on it yet."
         return
     fi
-    # The disk's existing EFI partition (Windows Boot Manager lives there).
+    # The disk's existing EFI partition (the other systems' boot loaders live there).
     ESP=$(lsblk -lnpo NAME,PARTTYPE "$disk" | awk -v g="$ESP_GUID" 'tolower($2)==g {print $1; exit}')
     if [[ -z $ESP ]]; then
-        ALONG_PROBLEM="No EFI partition found on $disk, so there's no existing UEFI system to install next to.\n\nIf Windows is on another disk, choose 'Erase a whole disk' and pick a disk that's empty."
+        ALONG_PROBLEM="No EFI partition found on $disk, so there's no existing UEFI system to install next to.\n\nIf the other system is on another disk, choose 'Erase the whole disk' and pick a disk that's empty."
         return
     fi
     # Free space on it: where it's mounted already, or mounted read-only for a moment.
@@ -355,6 +369,12 @@ check_alongside() {
         return
     fi
 
+    # BitLocker: Windows may ask for the recovery key once the boot menu changes.
+    # (If this can't be read, it stops here. Else nobody would hear about the key.)
+    fstypes=$(lsblk -lnpo FSTYPE "$disk")
+    if grep -qx BitLocker <<<"$fstypes"; then BITLOCKER=1; fi
+    if grep -qxE 'BitLocker|ntfs' <<<"$fstypes"; then HAS_WINDOWS=1; fi
+
     # Largest free block on the disk (sgdisk: first/last sector of the largest gap).
     ss=$(blockdev --getss "$disk")
     first=$(sgdisk -F "$disk" 2>/dev/null | tail -1)
@@ -362,12 +382,13 @@ check_alongside() {
     [[ $first =~ ^[0-9]+$ && $last =~ ^[0-9]+$ ]] && (( first > 0 && last > first )) \
         && FREE_BYTES=$(( (last - first + 1) * ss ))
     if (( FREE_BYTES < MIN_DISK_GIB * 1024**3 )); then
-        ALONG_PROBLEM="Not enough free space on $disk: the largest free space is $(numfmt --to=iec "$FREE_BYTES"), felineOS needs at least $MIN_DISK_GIB GiB (more for games).\n\nMake room in Windows first:\n  1. Right-click Start > Disk Management\n  2. Right-click (C:) > Shrink Volume\n  3. Shrink by at least $(( MIN_DISK_GIB * 1024 )) MB (e.g. 102400 MB = 100 GB)\n  4. Leave the new space 'Unallocated', then boot this USB again."
+        ALONG_PROBLEM="Not enough free space on $disk: the largest free space is $(numfmt --to=iec "$FREE_BYTES"), felineOS needs at least $MIN_DISK_GIB GiB (more for games).\n\n"
+        if [[ $HAS_WINDOWS == 0 ]]; then
+            ALONG_PROBLEM+="Make room first (back up your files before):\n  1. Start a live USB with GParted, for example the one of your other Linux\n  2. Right-click its big partition > Resize/Move (unlock an encrypted one first)\n  3. Make it at least $(( MIN_DISK_GIB * 1024 )) MiB smaller (e.g. 102400 MiB = 100 GiB) and press Apply\n  4. Leave the new space 'unallocated', then boot this USB again."
+            return
+        fi
+        ALONG_PROBLEM+="Make room in Windows first:\n  1. Right-click Start > Disk Management\n  2. Right-click (C:) > Shrink Volume\n  3. Shrink by at least $(( MIN_DISK_GIB * 1024 )) MB (e.g. 102400 MB = 100 GB)\n  4. Leave the new space 'Unallocated', then boot this USB again."
     fi
-    # BitLocker: Windows may ask for the recovery key once the boot menu changes.
-    # (Read first: if that fails, it stops here. Else nobody would hear about the key.)
-    fstypes=$(lsblk -lnpo FSTYPE "$disk")
-    if grep -qx BitLocker <<<"$fstypes"; then BITLOCKER=1; fi
     return 0
 }
 
@@ -545,7 +566,7 @@ text_questions() {
     MODE=erase
     if [[ $BOOTMODE == uefi ]]; then
         MODE=$(ask --menu "How do you want to install felineOS?" 16 74 2 \
-            alongside "Next to Windows / another OS (dual boot, keeps your data)" \
+            alongside "Next to Windows or another Linux (dual boot, keeps your data)" \
             erase     "Erase a whole disk and use it only for felineOS") || exit 0
     fi
 
@@ -573,7 +594,7 @@ text_questions() {
         [[ -z $ERASE_PROBLEM ]] || die "$ERASE_PROBLEM"
         disk_bytes=$(lsblk -dnbo SIZE "$DISK")
     else
-        DISK=$(ask --menu "Choose the disk that has Windows (or your other OS) on it.\nNothing on it will be erased: felineOS goes into its free space.$left" 22 74 8 "${disks[@]}") || exit 0
+        DISK=$(ask --menu "Choose the disk that has your other system (Windows, Linux) on it.\nNothing on it will be erased: felineOS goes into its free space.$left" 22 74 8 "${disks[@]}") || exit 0
         DISK_ID=${ids[$DISK]}
         same_disk_or_die
         check_alongside "$DISK"
@@ -582,9 +603,11 @@ text_questions() {
         if [[ $BITLOCKER == 1 ]]; then
             ask --yesno --defaultno "BitLocker is ON for a partition on this disk.\n\nAfter installing, Windows may ask for your BitLocker RECOVERY KEY at the next start. Without it you can lose access to Windows.\n\nBefore continuing: in Windows, suspend BitLocker (Control Panel > BitLocker > Suspend protection), or make sure you have the recovery key (aka.ms/myrecoverykey).\n\nContinue anyway?" 18 74 || exit 0
         fi
-        ask --yesno "Before installing next to Windows, please check:\n
+        local off="- Your other system must be shut down, not hibernated."
+        [[ $HAS_WINDOWS == 0 ]] || off="- Fast Startup must be OFF in Windows (Control Panel > Power Options > Choose what the power buttons do), and Windows must be shut down, not hibernated."
+        ask --yesno "Before installing next to another system, please check:\n
  - Back up anything important. The installer only adds a partition in free space, but a backup is always a good idea.
- - Fast Startup must be OFF in Windows (Control Panel > Power Options > Choose what the power buttons do), and Windows must be shut down, not hibernated.\n
+ $off\n
 These partitions on $DISK will be kept:\n
 $(lsblk -lno NAME,SIZE,FSTYPE,LABEL "$DISK" | tail -n +2)\n
 Continue?" 24 76 || exit 0
@@ -905,7 +928,8 @@ install_system() {
 
     make_pacconf
 
-    # Dual boot: os-prober finds Windows for the GRUB menu; ntfs-3g to open Windows drives.
+    # Dual boot: os-prober knows the other systems' names for the GRUB menu; ntfs-3g to
+    # open Windows drives.
     [[ $MODE == alongside ]] && TARGET_PACKAGES+=(os-prober ntfs-3g)
     if [[ $NO_GAMING == yes ]]; then
         local keep=() pkg
@@ -1032,9 +1056,14 @@ EOF
     # on top of them at every start.
     echo 'GRUB_EARLY_INITRD_LINUX_STOCK=""' >> "$MNT/etc/default/grub"
     if [[ $MODE == alongside ]]; then
-        # Add Windows (and any other OS) to the menu; longer timeout to pick it.
+        # Add the other systems to the menu; longer timeout to pick one.
         sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=5/' "$MNT/etc/default/grub"
-        echo 'GRUB_DISABLE_OS_PROBER=false' >> "$MNT/etc/default/grub"
+        if [[ -x $MNT/etc/grub.d/29_felineos-other-systems ]]; then
+            # Ours starts them with their own boot loaders, and runs os-prober itself.
+            printf '%s\n' 'GRUB_FELINEOS_OTHER_SYSTEMS=true' 'GRUB_DISABLE_OS_PROBER=true' >> "$MNT/etc/default/grub"
+        else   # felineos-desktop before 0.14.1
+            echo 'GRUB_DISABLE_OS_PROBER=false' >> "$MNT/etc/default/grub"
+        fi
     fi
     sed -i 's/^#\?GRUB_BTRFS_SUBMENUNAME=.*/GRUB_BTRFS_SUBMENUNAME="felineOS snapshots"/' "$MNT/etc/default/grub-btrfs/config"
     # Only snapper's snapshots get into that menu. (felineos-desktop's pacman hook has
@@ -1096,6 +1125,7 @@ if [[ $BOOTMODE == uefi ]]; then
     # Not on a shared EFI partition: that path may belong to Windows.
     if [[ $MODE == erase ]]; then
         grub-install --target=x86_64-efi --efi-directory=/efi --removable
+        echo GRUB_FELINEOS_OWN_FALLBACK=true >> /etc/default/grub
     fi
 fi
 # Our preset (felineos-desktop) enables NetworkManager + bluetooth, disables networkd/iwd.
@@ -1147,10 +1177,13 @@ EOF
     }
     progress 97 "Writing the boot menu"
     # Twice: grub-btrfs only adds its "snapshots" submenu once its own file exists.
-    local _
+    local _ menu_from
     for _ in 1 2; do
+        menu_from=$(stat -c %s "$LOG")
         arch-chroot "$MNT" grub-mkconfig -o /boot/grub/grub.cfg >>"$LOG" 2>&1 || die "Writing the boot menu failed."
     done
+
+    if [[ $MODE == alongside ]]; then other_systems_note "$menu_from"; fi
 
     # A broken drive often only says so when the data really has to go there.
     progress 98 "Writing everything to the disk"
@@ -1264,7 +1297,9 @@ uefi_entry() {
             # file of another system can be there: that one stays.
             if [[ ! -e $fallback ]]; then
                 if arch-chroot "$MNT" grub-install --target=x86_64-efi --efi-directory=/efi --removable >>"$LOG" 2>&1 \
-                    && sync -f "$MNT/efi"; then ours=1; else rm -f -- "$fallback"; fi
+                    && sync -f "$MNT/efi"; then
+                    ours=1; echo GRUB_FELINEOS_OWN_FALLBACK=true >> "$MNT/etc/default/grub"
+                else rm -f -- "$fallback"; fi
             fi
             if [[ -n $ours ]]; then
                 way="felineOS or its disk in the PC's boot menu (often F12, F11, F9 or Esc). That's also the way if the command fails."
@@ -1409,7 +1444,9 @@ case ${1:-text} in
         text_questions
         install_system
         if [[ $MODE == alongside ]]; then
-            ask --msgbox "felineOS is installed next to your other OS!\n\nAt every start you'll see the felineOS boot menu: Windows is listed there too (if it's missing, run 'sudo grub-mkconfig -o /boot/grub/grub.cfg' in felineOS).\n\nIf Windows shows the wrong time afterwards: Linux keeps the hardware clock in UTC, Windows in local time. Fix it in Windows by running this in an admin terminal:\n\nreg add HKLM\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation /v RealTimeIsUniversal /d 1 /t REG_DWORD /f" 22 78
+            clock=""
+            [[ $HAS_WINDOWS == 0 ]] || clock="\n\nIf Windows shows the wrong time afterwards: Linux keeps the hardware clock in UTC, Windows in local time. Fix it in Windows by running this in an admin terminal:\n\nreg add HKLM\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation /v RealTimeIsUniversal /d 1 /t REG_DWORD /f"
+            ask --msgbox "felineOS is installed next to your other system!\n\nAt every start you'll see the felineOS boot menu: pick felineOS or your other system there. (If the other one is missing: the PC's own boot menu, often F12, starts it too.)$clock" 22 78
         fi
         if [[ -n $BROKEN_LIBS ]]; then
             ask --msgbox "Good to know: Arch Linux is in the middle of an update, and these programs can't start yet:\n\n$BROKEN_LIBS\n\nThis fixes itself: in a few hours, click the update button in the top bar (or run 'sudo pacman -Syu')." 20 78 || true
