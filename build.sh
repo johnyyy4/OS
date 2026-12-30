@@ -9,8 +9,8 @@
 #   4. Check that every program in the ISO can start (felineos-check-libs): Arch
 #      is a rolling release, and an ISO built while a library update is only half
 #      published ships broken programs (2026-12-07: fuzzel, i.e. every menu).
-#      Also that the icon font is in its font cache, and that your home folder's
-#      path isn't in the ISO.
+#      Also that the icon font is in its font cache, and that neither your home
+#      folder's path nor an ID of your PC is in the ISO.
 #   5. Check that the ISO fits on GitHub (at most 2 GiB per file)
 set -euo pipefail
 
@@ -106,19 +106,36 @@ if ! cached=$(chroot "$WORK/x86_64/airootfs" /bin/sh -c 'fc-cat /var/cache/fontc
 fi
 
 # --- Nothing personal in it? ---------------------------------------------------
-# The path of your home folder or of this repo in any file (not inside compressed ones):
-# grep's exit code 1 is the only good one (0: found, 2: something couldn't be read).
-echo "==> Checking that your home folder's path isn't in the ISO"
-# shellcheck disable=SC2001  # sed: every special character gets a backslash
+# The path of your home folder or of this repo, and the IDs of this PC, in any file (not
+# inside compressed ones): grep's exit code 1 is the only good one (0: found, 2: something
+# couldn't be read).
+echo "==> Checking that your home folder's path and your PC's IDs aren't in the ISO"
 # As a whole name: /home/cat is no match in /home/cats.
-path_re() { printf '%s([^[:alnum:]_-]|$)' "$(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$1")"; }
+# shellcheck disable=SC2001  # sed: every special character gets a backslash
+whole() { printf '%s([^[:alnum:]_-]|$)\n' "$(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$1")"; }
+personal() {
+    local f id
+    whole "${user_home:?}"
+    whole "$ROOT"
+    for f in /etc/machine-id /sys/class/dmi/id/{product_uuid,product_serial,board_serial,chassis_serial}; do
+        read -r id 2>/dev/null <"$f" || continue
+        # Not the placeholders of some PCs ("Default string", 00000000, 123456789).
+        [[ ${#id} -ge 7 && $id == *[0-9]* && ! $id =~ ^0?123456789 && -n ${id//[0.-]/} ]] || continue
+        whole "$id"
+    done
+}
+patterns=$(personal)
 found=0
-LC_ALL=C grep -rlaE -D skip -e "$(path_re "${user_home:?}")" -e "$(path_re "$ROOT")" \
+LC_ALL=C grep -rlaiE -D skip -f <(printf '%s\n' "$patterns") \
     "$WORK/iso" "$WORK/efiboot.img" "$WORK/x86_64/airootfs" || found=$?
+# By name too: the UUID in there can be written in another byte order.
+for f in "$WORK"/x86_64/airootfs/etc/nvme/host{nqn,id}; do
+    if [[ -e $f ]]; then echo "$f"; found=0; fi
+done
 if (( found != 1 )); then
     reject_iso
-    echo "NOT FOR PUBLISHING: the files above have the path of your home folder in them (or" >&2
-    echo "couldn't be checked). The ISO was renamed to $iso.broken" >&2
+    echo "NOT FOR PUBLISHING: the files above have your home folder's path or an ID of your PC in" >&2
+    echo "them (or couldn't be checked). The ISO was renamed to $iso.broken" >&2
     exit 1
 fi
 

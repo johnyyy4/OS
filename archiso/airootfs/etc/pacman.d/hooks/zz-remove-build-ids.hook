@@ -1,0 +1,15 @@
+# remove from airootfs!
+# nvme-cli writes two IDs when it's installed, and hostnqn is made from the hardware UUID of
+# the PC that builds the ISO. They're only for NVMe drives over the network.
+# build.sh refuses an ISO that still has them.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = *
+
+[Action]
+Description = Removing the IDs of the PC that builds the ISO...
+When = PostTransaction
+Depends = coreutils
+Exec = /usr/bin/rm -f /etc/nvme/hostnqn /etc/nvme/hostid
