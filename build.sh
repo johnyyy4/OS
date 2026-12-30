@@ -9,7 +9,8 @@
 #   4. Check that every program in the ISO can start (felineos-check-libs): Arch
 #      is a rolling release, and an ISO built while a library update is only half
 #      published ships broken programs (2026-12-07: fuzzel, i.e. every menu).
-#      Also that the icon font is in its font cache.
+#      Also that the icon font is in its font cache, and that your home folder's
+#      path isn't in the ISO.
 #   5. Check that the ISO fits on GitHub (at most 2 GiB per file)
 set -euo pipefail
 
@@ -30,6 +31,35 @@ done
 
 as_user() { sudo -u "$SUDO_USER" -- "$@"; }
 
+# The ISO is built outside your home folder: mkarchiso writes the path of its work
+# folder into the ISO (boot/syslinux/hdt/modalias.gz), and with it your user name.
+# A new, empty folder each time, so old builds can't leak into new ones.
+WORK=$(mktemp -d /var/tmp/felineos-build.XXXXXXXX)
+# Only root can get in there. If pacman should ever download as another user
+# (DownloadUser in archiso/pacman.conf), that user needs a way in.
+user_home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+
+# Drop the multi-GB work folder at the end, also when the build fails. Never while
+# something is still mounted in it: that could be this PC's own /dev.
+drop_work() {
+    local mounts
+    if ! mounts=$(findmnt -rno TARGET) || grep -qF "$WORK/" <<<"$mounts"; then
+        echo "Didn't delete $WORK: something may still be mounted in it. Restart, then delete it." >&2
+        return 0
+    fi
+    rm -rf --one-file-system -- "$WORK"
+}
+trap drop_work EXIT
+
+# This ISO mustn't be used: rename it, so nobody writes it to a USB stick or publishes it.
+reject_iso() {
+    mv "$iso" "out/${iso##*/}.broken"
+    iso="out/${iso##*/}"
+    rm -rf "$ROOT/build"
+    chown -R "$SUDO_UID:$SUDO_GID" out repo
+    echo >&2
+}
+
 # --- 1. Build felineOS packages into a local repo -----------------------------
 REPO="$ROOT/repo/x86_64"
 rm -rf "$ROOT/repo" "$ROOT/build"
@@ -48,19 +78,15 @@ cp -a archiso "$PROFILE"
 sed -i "s|@FELINEOS_REPO@|$REPO|" "$PROFILE/pacman.conf"
 
 # --- 3. Build the ISO ----------------------------------------------------------
-# Start from a clean work dir so old builds can't leak into new ones.
-rm -rf work
 mkdir -p out
-mkarchiso -v -w work -o out "$PROFILE"
-iso=$(ls -t out/*.iso | head -n 1)   # the one just built
+# It only comes into out/ after all checks: a build that's stopped leaves no unchecked one.
+mkarchiso -v -w "$WORK" -o "$WORK/out" "$PROFILE"
+iso=$(echo "$WORK"/out/*.iso)
 
 # --- 4. Can every program start? ----------------------------------------------
 echo "==> Checking the shared libraries of every program in the ISO"
-if ! python3 -I packages/felineos-desktop/files/usr/bin/felineos-check-libs work/x86_64/airootfs; then
-    mv "$iso" "$iso.broken"
-    rm -rf work "$ROOT/build"
-    chown -R "$SUDO_UID:$SUDO_GID" out repo
-    echo >&2
+if ! python3 -I packages/felineos-desktop/files/usr/bin/felineos-check-libs "$WORK/x86_64/airootfs"; then
+    reject_iso
     echo "NOT USABLE: programs in this ISO can't start (see above), so it was renamed to" >&2
     echo "  $iso.broken" >&2
     echo "Don't write it to a USB stick. Arch fixes these within hours: build again later." >&2
@@ -71,19 +97,35 @@ fi
 # The live system trusts that cache: with fonts missing in it, the desktop shows boxes
 # instead of icons (zz-font-cache.hook). Read what's in it: a font search on this copy
 # would scan the fonts again and say all is well.
-if ! cached=$(chroot work/x86_64/airootfs /bin/sh -c 'fc-cat /var/cache/fontconfig/*.cache-*') \
+if ! cached=$(chroot "$WORK/x86_64/airootfs" /bin/sh -c 'fc-cat /var/cache/fontconfig/*.cache-*') \
     || [[ $cached != *JetBrainsMonoNerdFont-Regular.ttf* ]]; then
-    mv "$iso" "$iso.broken"
-    rm -rf work "$ROOT/build"
-    chown -R "$SUDO_UID:$SUDO_GID" out repo
-    echo >&2
+    reject_iso
     echo "NOT USABLE: the icon font isn't in this ISO's font cache, so the desktop would show" >&2
     echo "boxes instead of icons. The ISO was renamed to $iso.broken" >&2
     exit 1
 fi
 
-# Drop the multi-GB work dir and hand the results back to the user who ran sudo.
-rm -rf work "$ROOT/build"
+# --- Nothing personal in it? ---------------------------------------------------
+# The path of your home folder or of this repo in any file (not inside compressed ones):
+# grep's exit code 1 is the only good one (0: found, 2: something couldn't be read).
+echo "==> Checking that your home folder's path isn't in the ISO"
+# shellcheck disable=SC2001  # sed: every special character gets a backslash
+# As a whole name: /home/cat is no match in /home/cats.
+path_re() { printf '%s([^[:alnum:]_-]|$)' "$(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$1")"; }
+found=0
+LC_ALL=C grep -rlaE -D skip -e "$(path_re "${user_home:?}")" -e "$(path_re "$ROOT")" \
+    "$WORK/iso" "$WORK/efiboot.img" "$WORK/x86_64/airootfs" || found=$?
+if (( found != 1 )); then
+    reject_iso
+    echo "NOT FOR PUBLISHING: the files above have the path of your home folder in them (or" >&2
+    echo "couldn't be checked). The ISO was renamed to $iso.broken" >&2
+    exit 1
+fi
+
+# Hand the results back to the user who ran sudo.
+mv "$iso" out/
+iso="out/${iso##*/}"
+rm -rf "$ROOT/build"
 chown -R "$SUDO_UID:$SUDO_GID" out repo
 
 # --- 5. Small enough for GitHub? -----------------------------------------------
