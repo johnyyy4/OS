@@ -117,19 +117,25 @@ ShellRoot {
         implicitWidth: 1060
         implicitHeight: 700
         color: root.c.base
+        // Small screens (also big ones with a high scale): a slim sidebar, and no logo in it.
+        readonly property bool narrow: width < 900
+        readonly property bool low: height < 560
+        readonly property bool tiny: narrow && height < 360   // the sidebar has room for icons only
 
         // sidebar
         Rectangle {
             id: side
             x: 14; y: 14
-            width: 240; height: parent.height - 28
+            width: win.narrow ? 96 : 240; height: parent.height - 28
             radius: 20
             color: root.c.surface
 
             Column {
-                x: 20; y: 24
+                x: win.narrow ? 10 : 20; y: win.low ? 14 : 24
                 spacing: 6
                 Row {
+                    visible: !win.low
+                    x: win.narrow ? 16 : 0
                     spacing: 12
                     Rectangle {
                         width: 44; height: 44; radius: 22
@@ -137,12 +143,13 @@ ShellRoot {
                         Txt { anchors.centerIn: parent; text: "󰏩"; color: root.c.base; font.pixelSize: 24 }
                     }
                     Column {
+                        visible: !win.narrow
                         anchors.verticalCenter: parent.verticalCenter
                         Txt { text: "felineOS"; font.pixelSize: 19; font.bold: true }
                         Txt { text: "welcome"; color: root.c.subtext; font.pixelSize: 12 }
                     }
                 }
-                Item { width: 1; height: 22 }
+                Item { visible: !win.low; width: 1; height: 22 }
                 Repeater {
                     model: root.pages
                     Rectangle {
@@ -150,16 +157,20 @@ ShellRoot {
                         required property var modelData
                         required property int index
                         readonly property bool isNow: index === root.page
-                        width: 200; height: 40; radius: 14
+                        width: win.narrow ? 76 : 200; height: win.tiny ? 24 : 40; radius: win.tiny ? 10 : 14
                         color: isNow ? root.c.accent : (pageHover.containsMouse ? root.c.muted : "transparent")
                         Behavior on color { ColorAnimation { duration: 150 } }
-                        Row {
-                            x: 14
+                        Grid {
+                            x: win.narrow ? (parent.width - width) / 2 : 14
                             anchors.verticalCenter: parent.verticalCenter
-                            spacing: 12
-                            Txt { width: 20; text: pageRow.modelData.icon; font.pixelSize: 17
+                            columns: win.narrow ? 1 : 2   // slim: the name below the icon
+                            spacing: win.narrow ? 0 : 12
+                            verticalItemAlignment: Grid.AlignVCenter
+                            horizontalItemAlignment: win.narrow ? Grid.AlignHCenter : Grid.AlignLeft
+                            Txt { width: win.narrow ? undefined : 20; text: pageRow.modelData.icon; font.pixelSize: 17
                                   color: pageRow.isNow ? root.c.base : root.c.accent }
-                            Txt { text: pageRow.modelData.name; font.pixelSize: 14; font.bold: pageRow.isNow
+                            Txt { visible: !win.tiny; text: win.narrow ? pageRow.modelData.name.split(" ")[0] : pageRow.modelData.name
+                                  font.pixelSize: win.narrow ? 10 : 14; font.bold: pageRow.isNow
                                   color: pageRow.isNow ? root.c.base : root.c.text }
                         }
                         MouseArea { id: pageHover; anchors.fill: parent; hoverEnabled: true
@@ -169,12 +180,18 @@ ShellRoot {
             }
             // Show at startup + close.
             Column {
-                x: 20
+                id: sideEnd
+                readonly property int room: win.narrow ? 76 : 200
+                x: win.narrow ? 10 : 20
                 anchors.bottom: parent.bottom
-                anchors.bottomMargin: 20
-                spacing: 14
-                Row {
-                    spacing: 10
+                anchors.bottomMargin: win.narrow ? 10 : 20
+                spacing: win.narrow ? 10 : 14
+                Grid {
+                    x: win.narrow ? (sideEnd.room - width) / 2 : 0
+                    columns: win.narrow ? 1 : 2
+                    spacing: win.narrow ? 4 : 10
+                    verticalItemAlignment: Grid.AlignVCenter
+                    horizontalItemAlignment: Grid.AlignHCenter
                     Rectangle {
                         width: 40; height: 22; radius: 11
                         color: root.d.startup ? root.c.accent : root.c.muted
@@ -196,26 +213,38 @@ ShellRoot {
                             }
                         }
                     }
-                    Txt { text: "Show at startup"; color: root.c.subtext; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                    Txt { text: win.narrow ? "Show at\nstartup" : "Show at startup"; color: root.c.subtext; font.pixelSize: win.narrow ? 10 : 12
+                          horizontalAlignment: Text.AlignHCenter }
                 }
-                Failed { width: 200; what: "startup"; text: "Couldn't change \"Show at startup\"." }
-                Label { width: 200; wrapMode: Text.Wrap; text: "Open this again any time: \"Welcome\" in the app menu (Super+Space) or in Settings." }
-                Btn { width: 200; icon: "󰄬"; label: "Let's go"; strong: true; onClicked: Qt.quit() }
+                Failed { width: sideEnd.room; what: "startup"; text: win.narrow ? "Didn't work." : "Couldn't change \"Show at startup\"." }
+                Label { visible: !win.narrow; width: 200; wrapMode: Text.Wrap; text: "Open this again any time: \"Welcome\" in the app menu (Super+Space) or in Settings." }
+                Btn { width: sideEnd.room; icon: win.narrow ? "" : "󰄬"; label: "Let's go"; strong: true; onClicked: Qt.quit() }
             }
         }
 
         // page area
         Flickable {
             id: flick
-            x: side.width + 42
+            x: side.width + 14 + margin
             y: 28
-            width: parent.width - side.width - 70
-            height: parent.height - 42
+            readonly property int margin: win.narrow ? 20 : 28
+            width: parent.width - x - margin
+            // (The "More below" line has its own place: a click too many on it mustn't
+            // choose something on the page.)
+            readonly property real room: parent.height - 42
+            readonly property bool scrolls: contentHeight > room + 1
+            height: scrolls ? room - more.height : room
             clip: true
-            contentHeight: pageCol.implicitHeight + 20
+            contentHeight: pageCol.implicitHeight + 14
             boundsBehavior: Flickable.StopAtBounds
+            interactive: scrolls
             // (not back to the top: an error line that goes away makes the page shorter)
             onContentHeightChanged: contentY = Math.min(contentY, Math.max(0, contentHeight - height))
+
+            // One page further (1) or back (-1), with a bit of the old one still in sight.
+            function scrollBy(dir) {
+                contentY = Math.max(0, Math.min(contentHeight - height, contentY + dir * Math.max(30, height - 30)))
+            }
 
             Column {
                 id: pageCol
@@ -231,9 +260,10 @@ ShellRoot {
                     Sub { text: "Everything is a few keys away. Super is the key with the Windows logo. You don't have to remember all of these: the app launcher and the panel (the power button at the top right) have buttons for the important ones." }
                     Grid {
                         width: parent.width
-                        columns: 2
+                        id: keys
+                        columns: width < 620 ? 1 : 2
                         columnSpacing: 12
-                        rowSpacing: 8
+                        rowSpacing: 5
                         Repeater {
                             model: [
                                 { k: ["Super", "Space"], t: "Apps (type to search)" },
@@ -259,8 +289,8 @@ ShellRoot {
                             ]
                             Rectangle {
                                 required property var modelData
-                                width: (pageCol.width - 12) / 2
-                                height: 44; radius: 12
+                                width: (keys.width - 12 * (keys.columns - 1)) / keys.columns
+                                height: 36; radius: 12
                                 color: root.c.surface
                                 Row {
                                     id: keyRow
@@ -281,12 +311,14 @@ ShellRoot {
                                     }
                                     Item { width: 6; height: 1 }
                                     Txt { anchors.verticalCenter: parent.verticalCenter; text: modelData.t; font.pixelSize: 12
-                                          width: Math.max(40, keyRow.width - x); elide: Text.ElideRight }
+                                          width: Math.max(40, keyRow.width - x); wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight }
                                 }
                             }
                         }
                     }
                     Sub { text: "Screenshots are saved in Pictures/Screenshots and copied, ready to paste: click the notification to open one. Super+J splits tiled windows the other way. Three fingers left/right on a touchpad switch workspaces. Point at the island at the top of the screen for CPU, GPU, RAM and temperatures." }
+                    // (says it in the sidebar when that's wide enough)
+                    Sub { visible: win.narrow; text: "Open this again any time: \"Welcome\" in the app menu (Super+Space) or in Settings." }
                 }
 
                 // ---- 1: look ----
@@ -425,15 +457,16 @@ ShellRoot {
                                 Rectangle {
                                     required property var modelData
                                     width: parent.width
-                                    height: 52; radius: 12
+                                    height: optCol.implicitHeight + 18; radius: 12
                                     color: root.c.base
                                     Column {
+                                        id: optCol
                                         x: 14
                                         anchors.verticalCenter: parent.verticalCenter
                                         width: parent.width - 140
                                         spacing: 2
-                                        Txt { text: modelData.opt; font.pixelSize: 13; font.bold: true; color: root.c.accent2 }
-                                        Label { width: parent.width; elide: Text.ElideRight; text: modelData.what }
+                                        Txt { width: parent.width; wrapMode: Text.Wrap; text: modelData.opt; font.pixelSize: 13; font.bold: true; color: root.c.accent2 }
+                                        Label { width: parent.width; wrapMode: Text.Wrap; text: modelData.what }
                                     }
                                     Btn {
                                         anchors.right: parent.right; anchors.rightMargin: 8
@@ -454,7 +487,8 @@ ShellRoot {
                             spacing: 10
                             Txt { text: "󰓅  4. Power mode for games"; font.pixelSize: 15; font.bold: true }
                             Sub { text: "Performance+ runs the PC at full speed and turns off blur, shadows and animations for a few more FPS. Back to Balanced for everyday use. Also in the panel (power button, top right), where \"Auto\" switches to Performance by itself while a game runs (Proton games and some native Linux games)." }
-                            Row {
+                            Flow {
+                                width: parent.width
                                 spacing: 8
                                 visible: root.power.available
                                 Repeater {
@@ -474,6 +508,7 @@ ShellRoot {
                             }
                             Label {
                                 visible: !root.power.available
+                                width: parent.width; wrapMode: Text.Wrap
                                 text: root.power.failed ? "Couldn't read the power mode."
                                                         : "Power modes aren't available (power-profiles-daemon isn't running)."
                             }
@@ -496,7 +531,8 @@ ShellRoot {
                             spacing: 10
                             Txt { text: "󰮯  Update every week or two"; font.pixelSize: 15; font.bold: true }
                             Sub { text: "The pacman icon in the bar shows how many updates are waiting; click it to update everything. Before updating, it shows Arch Linux's news, and stops to ask when an update needs a step by hand." }
-                            Row {
+                            Flow {
+                                width: parent.width
                                 spacing: 8
                                 Btn { icon: "󰚰"; label: "Update now"; strong: true; onClicked: root.launch(["felineos-update"]) }
                                 Btn { icon: "󰎕"; label: "Arch Linux news"; onClicked: root.launch(["xdg-open", "https://archlinux.org/news/"]) }
@@ -526,6 +562,19 @@ ShellRoot {
                 }
             }
         }
+        // Says that the page goes on; a click scrolls.
+        Item {
+            id: more
+            visible: flick.contentHeight - flick.height - flick.contentY > 4
+            x: flick.x; y: flick.y + flick.height
+            width: flick.width; height: 30
+            Txt { anchors.centerIn: parent; text: "󰅀  More below"; color: root.c.accent; font.pixelSize: 12 }
+            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                        onClicked: flick.scrollBy(1) }
+        }
+        // The same by keyboard (keys that no text field and no list here uses).
+        Shortcut { sequences: ["PgDown"]; onActivated: flick.scrollBy(1) }
+        Shortcut { sequences: ["PgUp"]; onActivated: flick.scrollBy(-1) }
     }
 
     // ---- building blocks ------------------------------------------------------------

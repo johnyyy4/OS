@@ -331,6 +331,13 @@ other_systems_note() {
     return 0
 }
 
+# Why there's no dual boot on a PC that started in BIOS mode ("" = it's in UEFI mode). Said at
+# the very start (window and text installer) and again where the choice would be.
+dualboot_note() {
+    [[ $BOOTMODE != uefi ]] || return 0
+    printf '%s' "This PC started in BIOS (legacy) mode: installing next to another system needs UEFI mode.\nErasing a whole disk works. If this PC supports UEFI (many older ones don't), you can switch it on in its firmware settings and start the USB stick again. But a system that was installed in BIOS mode usually doesn't start in UEFI mode."
+}
+
 # Installing next to another OS on DISK: sets ESP, FREE_BYTES, BITLOCKER, HAS_WINDOWS (0/1)
 # and ALONG_PROBLEM ("" = fine).
 check_alongside() {
@@ -338,7 +345,7 @@ check_alongside() {
     ESP="" FREE_BYTES=0 BITLOCKER=0 HAS_WINDOWS=0 ALONG_PROBLEM=""
     if maybe_live "$disk"; then ALONG_PROBLEM=$LIVE_NOT_FOUND; return; fi
     if [[ $BOOTMODE != uefi ]]; then
-        ALONG_PROBLEM="This PC started the live USB in old BIOS mode: installing next to another OS needs UEFI mode."
+        ALONG_PROBLEM=$(dualboot_note)
         return
     fi
     local pttype
@@ -569,10 +576,11 @@ text_questions() {
     fi
     has_internet || die "No internet connection. Connect with the network icon in the bar (or a cable), then start the installer again."
 
-    ask --yesno "Welcome to felineOS!\n\nYou can install felineOS on a whole disk (erasing it), or next to Windows or another OS that's already installed (dual boot).\n\nYou'll be asked a few questions first; nothing is changed until you confirm at the end.\n\nContinue?" 15 70 || exit 0
-
     MODE=erase
-    if [[ $BOOTMODE == uefi ]]; then
+    if [[ $BOOTMODE != uefi ]]; then
+        ask --yesno "Welcome to felineOS!\n\nOn this PC, felineOS needs a whole disk (it will be erased).\n\n$(dualboot_note)\n\nYou'll be asked a few questions first; nothing is changed until you confirm at the end.\n\nContinue?" 22 70 || exit 0
+    else
+        ask --yesno "Welcome to felineOS!\n\nYou can install felineOS on a whole disk (erasing it), or next to Windows or another OS that's already installed (dual boot).\n\nYou'll be asked a few questions first; nothing is changed until you confirm at the end.\n\nContinue?" 15 70 || exit 0
         MODE=$(ask --menu "How do you want to install felineOS?" 16 74 2 \
             alongside "Next to Windows or another Linux (dual boot, keeps your data)" \
             erase     "Erase a whole disk and use it only for felineOS") || exit 0
@@ -1390,8 +1398,10 @@ probe() {
     jq -cn --arg boot "$BOOTMODE" --argjson sb "$SECUREBOOT" --argjson net "$internet" \
         --arg tz "$tz" --arg kb "$kb" --arg kb2 "${kb2:-}" --argjson disks "$disks_json" --argjson min "$MIN_DISK_GIB" \
         --arg nonlatin "$NONLATIN_LAYOUTS" --arg left "$(left_out)" \
+        --arg note "$(dualboot_note)" \
         '{bootmode: $boot, secureboot: ($sb == 1), internet: $net, tz_guess: $tz, kb_guess: $kb, kb2_guess: $kb2,
-          nonlatin: ($nonlatin | split(" ") | map(select(. != ""))), min_gib: $min, disks: $disks, left_out: $left}'
+          nonlatin: ($nonlatin | split(" ") | map(select(. != ""))), min_gib: $min, disks: $disks, left_out: $left,
+          dualboot_note: $note}'
 }
 
 layouts() {

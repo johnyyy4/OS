@@ -348,19 +348,25 @@ ShellRoot {
         implicitWidth: 1100
         implicitHeight: 720
         color: root.c.base
+        // Small screens (also big ones with a high scale): a slim sidebar, and no logo in it.
+        readonly property bool narrow: width < 900
+        readonly property bool low: height < 560
+        readonly property bool tiny: narrow && height < 420   // the sidebar has room for icons only
 
         // sidebar
         Rectangle {
             id: side
             x: 14; y: 14
-            width: 250; height: parent.height - 28
+            width: win.narrow ? 88 : 250; height: parent.height - 28
             radius: 20
             color: root.c.surface
 
             Column {
-                x: 22; y: 24
+                x: win.narrow ? 8 : 22; y: win.low ? 14 : 24
                 spacing: 6
                 Row {
+                    visible: !win.low
+                    x: win.narrow ? 14 : 0
                     spacing: 12
                     Rectangle {
                         width: 44; height: 44; radius: 22
@@ -368,12 +374,13 @@ ShellRoot {
                         Txt { anchors.centerIn: parent; text: "󰏩"; color: root.c.base; font.pixelSize: 24 }
                     }
                     Column {
+                        visible: !win.narrow
                         anchors.verticalCenter: parent.verticalCenter
                         Txt { text: "felineOS"; font.pixelSize: 19; font.bold: true }
                         Txt { text: "installer"; color: root.c.subtext; font.pixelSize: 12 }
                     }
                 }
-                Item { width: 1; height: 22 }
+                Item { visible: !win.low; width: 1; height: 22 }
                 Repeater {
                     model: root.steps
                     Rectangle {
@@ -382,22 +389,26 @@ ShellRoot {
                         required property int index
                         readonly property bool isDone: index < root.step
                         readonly property bool isNow: index === root.step
-                        width: 206; height: 40; radius: 14
+                        width: win.narrow ? 72 : 206; height: win.tiny ? 24 : 40; radius: win.tiny ? 10 : 14
                         color: isNow ? root.c.accent : "transparent"
-                        Row {
-                            x: 14
+                        Grid {
+                            x: win.narrow ? (parent.width - width) / 2 : 14
                             anchors.verticalCenter: parent.verticalCenter
-                            spacing: 12
+                            columns: win.narrow ? 1 : 2   // slim: the name below the icon
+                            spacing: win.narrow ? 0 : 12
+                            verticalItemAlignment: Grid.AlignVCenter
+                            horizontalItemAlignment: win.narrow ? Grid.AlignHCenter : Grid.AlignLeft
                             Txt {
-                                width: 20
+                                width: win.narrow ? undefined : 20
                                 text: stepRow.isDone ? "󰄬" : stepRow.modelData.icon
                                 color: stepRow.isNow ? root.c.base : (stepRow.isDone ? root.c.accent : root.c.subtext)
                                 font.pixelSize: 17
                             }
                             Txt {
+                                visible: !win.tiny
                                 text: stepRow.modelData.name
                                 color: stepRow.isNow ? root.c.base : (stepRow.isDone ? root.c.text : root.c.subtext)
-                                font.pixelSize: 14
+                                font.pixelSize: win.narrow ? 10 : 14
                                 font.bold: stepRow.isNow
                             }
                         }
@@ -406,13 +417,16 @@ ShellRoot {
             }
             // Help on/off (beginner/advanced), changeable on every step.
             Column {
-                x: 22
+                x: win.narrow ? (parent.width - width) / 2 : 22
                 anchors.bottom: parent.bottom
-                anchors.bottomMargin: 20
+                anchors.bottomMargin: win.narrow ? 10 : 20
                 spacing: 10
                 visible: root.modeChosen && root.step < 6
-                Row {
-                    spacing: 10
+                Grid {
+                    columns: win.narrow ? 1 : 2
+                    spacing: win.narrow ? 2 : 10
+                    verticalItemAlignment: Grid.AlignVCenter
+                    horizontalItemAlignment: Grid.AlignHCenter
                     Rectangle {
                         width: 40; height: 22; radius: 11
                         color: root.beginner ? root.c.accent : root.c.muted
@@ -424,9 +438,10 @@ ShellRoot {
                         }
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.beginner = !root.beginner }
                     }
-                    Txt { text: "Help texts"; color: root.c.subtext; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                    Txt { visible: !win.tiny; text: win.narrow ? "Help" : "Help texts"; color: root.c.subtext; font.pixelSize: win.narrow ? 10 : 12 }
                 }
                 Txt {
+                    visible: !win.narrow
                     text: "=^.^=  step " + (root.step + 1) + " of " + root.steps.length
                     color: root.c.muted; font.pixelSize: 12
                 }
@@ -434,12 +449,54 @@ ShellRoot {
         }
 
         // pages
+        // How much there is to say depends on the PC and on what happened, and the window
+        // can be small: every page scrolls. (The last one has no buttons below, so their
+        // room is free.)
+        Flickable {
+            id: page
+            x: side.width + 14 + margin
+            y: win.low ? 20 : 30
+            readonly property int margin: win.narrow ? 20 : 32
+            width: parent.width - x - margin
+            // (The "More below" line has its own place: a click too many on it mustn't
+            // choose something on the page.)
+            readonly property real room: parent.height - y - (root.step < 6 ? (win.low ? 74 : 80) : 24)
+            readonly property bool scrolls: contentHeight > room + 1
+            height: scrolls ? room - more.height : room
+            contentHeight: body.implicitHeight
+            boundsBehavior: Flickable.StopAtBounds
+            interactive: scrolls
+            clip: true
+            // (not back to the top: a line that goes away makes the page shorter)
+            onContentHeightChanged: contentY = Math.min(contentY, Math.max(0, contentHeight - height))
+            // One page further (1) or back (-1), with a bit of the old one still in sight.
+            function scrollBy(dir) {
+                contentY = Math.max(0, Math.min(contentHeight - height, contentY + dir * Math.max(30, height - 30)))
+            }
+            Connections {
+                target: root
+                function onStepChanged() { page.contentY = 0 }
+                // "Try again", an error, the end: what's new is at the top.
+                function onInstallingChanged() { page.contentY = 0 }
+            }
+        }
+        // Says that the page goes on; a click scrolls.
         Item {
+            id: more
+            visible: page.contentHeight - page.height - page.contentY > 4
+            x: page.x; y: page.y + page.height
+            width: page.width; height: 30
+            Txt { anchors.centerIn: parent; text: "󰅀  More below"; color: root.c.accent; font.pixelSize: 12 }
+            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                        onClicked: page.scrollBy(1) }
+        }
+        // The same by keyboard (keys that no text field and no list here uses).
+        Shortcut { sequences: ["PgDown"]; onActivated: page.scrollBy(1) }
+        Shortcut { sequences: ["PgUp"]; onActivated: page.scrollBy(-1) }
+        Column {
             id: body
-            x: side.width + 14 + 32
-            y: 30
-            width: parent.width - x - 32
-            height: parent.height - 30 - 90
+            parent: page.contentItem
+            width: page.width
 
             // 0: Welcome -----------------------------------------------------------
             Column {
@@ -453,14 +510,18 @@ ShellRoot {
                     width: parent.width
                     spacing: 14
                     Choice {
+                        id: newChoice
                         width: (parent.width - 14) / 2
+                        height: Math.max(implicitHeight, proChoice.implicitHeight)
                         icon: "󰋗"; title: "I'm new to Linux"
                         text: "Every step explains what it means, with safe choices already picked."
                         selected: root.modeChosen && root.beginner
                         onPicked: { root.beginner = true; root.modeChosen = true }
                     }
                     Choice {
+                        id: proChoice
                         width: (parent.width - 14) / 2
+                        height: Math.max(implicitHeight, newChoice.implicitHeight)
                         icon: "󰆍"; title: "I know what I'm doing"
                         text: "Compact steps, plus the partition size and extra packages."
                         selected: root.modeChosen && !root.beginner
@@ -497,6 +558,16 @@ ShellRoot {
                             ok: false
                             text: "Couldn't look at this PC. Try the text installer (app menu)."
                         }
+                    }
+                }
+                // Started in BIOS mode: no dual boot. Said here, not only after choosing it.
+                Card {
+                    width: parent.width
+                    visible: !!(root.pc && root.pc.dualboot_note)
+                    IconNote {
+                        width: parent.width
+                        icon: "󰋼"; title: "On this PC, felineOS needs a whole disk"
+                        text: root.pc ? root.nl(root.pc.dualboot_note) : ""
                     }
                 }
             }
@@ -536,7 +607,7 @@ ShellRoot {
                 Row {
                     width: parent.width
                     spacing: 14
-                    height: Math.max(170, Math.min(root.beginner ? 300 : 380, body.height - (root.beginner ? 300 : 200)))
+                    height: Math.max(tryCard.implicitHeight, Math.min(root.beginner ? 300 : 380, page.room - (root.beginner ? 300 : 200)))
                     Card {
                         width: (parent.width - 14) * 0.55
                         height: parent.height
@@ -568,11 +639,12 @@ ShellRoot {
                                 Row {
                                     x: 10; anchors.verticalCenter: parent.verticalCenter; spacing: 10
                                     Rectangle {
+                                        anchors.verticalCenter: parent.verticalCenter
                                         width: 36; height: 22; radius: 6
                                         color: kbRow.sel ? root.c.base : root.c.muted
                                         Txt { anchors.centerIn: parent; text: kbRow.modelData.layout.toUpperCase(); color: kbRow.sel ? root.c.accent : root.c.text; font.pixelSize: 10; font.bold: true }
                                     }
-                                    Txt { text: kbRow.modelData.name; color: kbRow.sel ? root.c.base : root.c.text; font.pixelSize: 13; font.bold: kbRow.sel; width: kbList.width - 80; elide: Text.ElideRight }
+                                    Txt { anchors.verticalCenter: parent.verticalCenter; text: kbRow.modelData.name; color: kbRow.sel ? root.c.base : root.c.text; font.pixelSize: 13; font.bold: kbRow.sel; width: kbList.width - 80; elide: Text.ElideRight }
                                 }
                                 MouseArea { id: kbHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                     onClicked: root.setKeyboard(kbRow.modelData.layout, kbRow.modelData.variant, kbRow.modelData.name) }
@@ -580,6 +652,7 @@ ShellRoot {
                         }
                     }
                     Card {
+                        id: tryCard
                         width: (parent.width - 14) * 0.45
                         height: parent.height
                         Column {
@@ -615,7 +688,7 @@ ShellRoot {
                                     }
                                 }
                             }
-                            Txt { visible: root.kb2 !== ""; text: "Switch layouts with Alt+Shift"; color: root.c.subtext; font.pixelSize: 11 }
+                            Txt { visible: root.kb2 !== ""; width: parent.width; wrapMode: Text.Wrap; text: "Switch layouts with Alt+Shift"; color: root.c.subtext; font.pixelSize: 11 }
                         }
                     }
                 }
@@ -659,7 +732,9 @@ ShellRoot {
                     spacing: 14
                     visible: root.diskInfo !== null
                     Choice {
+                        id: nextChoice
                         width: (parent.width - 14) / 2
+                        height: Math.max(implicitHeight, eraseChoice.implicitHeight)
                         icon: "󰍺"; title: "Next to " + root.other
                         text: root.diskInfo && root.diskInfo.alongside_problem
                               ? root.nl(root.diskInfo.alongside_problem).split("\n")[0]
@@ -669,7 +744,9 @@ ShellRoot {
                         onPicked: root.mode = "alongside"
                     }
                     Choice {
+                        id: eraseChoice
                         width: (parent.width - 14) / 2
+                        height: Math.max(implicitHeight, nextChoice.implicitHeight)
                         icon: "󰆴"; title: "Erase the whole disk"
                         text: root.diskInfo && root.diskInfo.erase_problem ? root.diskInfo.erase_problem
                               : "Everything on this disk is deleted. Simplest for a PC that's only felineOS."
@@ -892,30 +969,7 @@ ShellRoot {
             }
 
             // 6: Install -----------------------------------------------------------
-            // How much there is to say depends on what happened, and the window can be
-            // small: this page scrolls. (It has no buttons below, so their room is free.)
-            Flickable {
-                id: page
-                visible: root.step === 6
-                width: parent.width
-                height: parent.height + 66
-                contentHeight: pageColumn.implicitHeight
-                boundsBehavior: Flickable.StopAtBounds
-                clip: true
-            }
-            Rectangle {
-                visible: page.visible && !page.atYEnd
-                anchors.bottom: page.bottom
-                width: page.width; height: 30
-                z: 1
-                color: root.c.base
-                Txt { anchors.centerIn: parent; text: "󰅀  More below"; color: root.c.accent; font.pixelSize: 12 }
-                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                            onClicked: page.contentY = Math.min(page.contentHeight - page.height, page.contentY + page.height - 60) }
-            }
             Column {
-                id: pageColumn
-                parent: page.contentItem
                 visible: root.step === 6
                 width: parent.width
                 spacing: 14
@@ -944,11 +998,7 @@ ShellRoot {
                     }
                     Card {
                         width: parent.width
-                        Row {
-                            spacing: 10
-                            Txt { text: "󰛨"; color: root.c.accent2; font.pixelSize: 18 }
-                            Txt { width: body.width - 70; wrapMode: Text.Wrap; text: root.tips[root.tip]; font.pixelSize: 13 }
-                        }
+                        IconText { width: parent.width; icon: "󰛨"; iconColor: root.c.accent2; iconSize: 18; text: root.tips[root.tip]; font.pixelSize: 13 }
                     }
                 }
                 // done
@@ -1023,9 +1073,9 @@ ShellRoot {
         // bottom buttons
         Row {
             anchors.right: parent.right
-            anchors.rightMargin: 32
+            anchors.rightMargin: page.margin
             anchors.bottom: parent.bottom
-            anchors.bottomMargin: 30
+            anchors.bottomMargin: win.low ? 16 : 30
             spacing: 10
             visible: root.step < 6
             Btn { width: 120; icon: "󰁍"; label: "Back"; visible: root.step > 0; onClicked: root.back() }
@@ -1063,6 +1113,56 @@ ShellRoot {
         }
     }
 
+    // An icon (or another small item, e.g. a tick box) in front of a text: centered on the
+    // text's FIRST line, whatever the font sizes are and however many lines there are.
+    component IconText: Item {
+        id: it
+        property string icon
+        property color iconColor: root.c.accent
+        property int iconSize: 14
+        property int spacing: 10
+        property alias text: itText.text
+        property alias color: itText.color
+        property alias font: itText.font
+        property alias textX: itText.x
+        default property alias lead: itLead.data
+        readonly property real lineHeight: itText.contentHeight / Math.max(1, itText.lineCount)
+        readonly property real leadWidth: Math.max(itLead.width, icon ? itIcon.width : 0)
+        readonly property real firstHeight: Math.max(itLead.height, icon ? itIcon.height : 0, lineHeight)
+        implicitWidth: Math.ceil(itText.x + itText.implicitWidth)
+        implicitHeight: Math.max(firstHeight, itText.y + itText.height)
+        Item {
+            id: itLead
+            y: Math.round((it.firstHeight - height) / 2)
+            width: childrenRect.width; height: childrenRect.height
+        }
+        Txt {
+            id: itIcon
+            y: Math.round((it.firstHeight - height) / 2)
+            visible: text !== ""
+            text: it.icon; color: it.iconColor; font.pixelSize: it.iconSize
+        }
+        Txt {
+            id: itText
+            x: it.leadWidth > 0 ? it.leadWidth + it.spacing : 0
+            y: Math.round((it.firstHeight - it.lineHeight) / 2)
+            width: it.width - x
+            wrapMode: Text.Wrap
+        }
+    }
+
+    // An icon with a title, and a longer text below the title.
+    component IconNote: Column {
+        id: note
+        property string icon
+        property string title
+        property string text
+        spacing: 3
+        IconText { id: noteTitle; width: parent.width; icon: note.icon; iconColor: root.c.accent2; iconSize: 18
+                   text: note.title; color: root.c.accent2; font.pixelSize: 12; font.bold: true }
+        Txt { x: noteTitle.textX; width: parent.width - x; wrapMode: Text.Wrap; text: note.text; color: root.c.subtext; font.pixelSize: 12 }
+    }
+
     // Beginner help ("What does this mean?").
     component Help: Rectangle {
         id: help
@@ -1074,18 +1174,7 @@ ShellRoot {
         color: "transparent"
         border.width: 1
         border.color: root.c.muted
-        Row {
-            id: helpCol
-            x: 14; y: 12
-            spacing: 10
-            Txt { text: "󰋗"; color: root.c.accent2; font.pixelSize: 18 }
-            Column {
-                width: help.width - 60
-                spacing: 3
-                Txt { text: "What does this mean?"; color: root.c.accent2; font.pixelSize: 12; font.bold: true }
-                Txt { width: parent.width; wrapMode: Text.Wrap; text: help.text; color: root.c.subtext; font.pixelSize: 12 }
-            }
-        }
+        IconNote { id: helpCol; x: 14; y: 12; width: help.width - 28; icon: "󰋗"; title: "What does this mean?"; text: help.text }
     }
 
     component Btn: Rectangle {
@@ -1132,11 +1221,7 @@ ShellRoot {
             id: chCol
             x: 18; y: 18; width: ch.width - 60
             spacing: 8
-            Row {
-                spacing: 10
-                Txt { text: ch.icon; color: root.c.accent; font.pixelSize: 24 }
-                Txt { text: ch.title; font.pixelSize: 16; font.bold: true; anchors.verticalCenter: parent.verticalCenter }
-            }
+            IconText { width: parent.width; icon: ch.icon; iconSize: 24; text: ch.title; font.pixelSize: 16; font.bold: true }
             Txt { width: parent.width; wrapMode: Text.Wrap; text: ch.text; color: root.c.subtext; font.pixelSize: 12 }
         }
         Rectangle {
@@ -1160,40 +1245,38 @@ ShellRoot {
         color: selected ? root.c.accent : (chipHover.containsMouse ? root.c.muted : root.c.base)
         border.width: selected ? 0 : 1
         border.color: root.c.muted
-        Row {
+        IconText {
             id: chipRow
             anchors.centerIn: parent
             spacing: 6
-            Txt { visible: chip.icon !== ""; text: chip.icon; font.pixelSize: 14; color: chip.selected ? root.c.base : root.c.accent }
-            Txt { text: chip.label; font.pixelSize: 12; font.bold: chip.selected; color: chip.selected ? root.c.base : root.c.text }
+            icon: chip.icon; iconColor: chip.selected ? root.c.base : root.c.accent
+            text: chip.label; font.pixelSize: 12; font.bold: chip.selected; color: chip.selected ? root.c.base : root.c.text
         }
         MouseArea { id: chipHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: chip.picked() }
     }
 
-    component Check: Row {
+    component Check: IconText {
         property bool ok: true
-        property string icon: ""
-        property string text
+        width: parent ? parent.width : 400
         spacing: 8
-        Txt { text: parent.icon || (parent.ok ? "󰄬" : "󰀦"); color: parent.ok ? root.c.accent : root.c.urgent; font.pixelSize: 14 }
-        Txt { text: parent.text; font.pixelSize: 13; color: parent.ok ? root.c.text : root.c.urgent; width: body.width - 80; wrapMode: Text.Wrap }
+        icon: ok ? "󰄬" : "󰀦"
+        iconColor: ok ? root.c.accent : root.c.urgent
+        color: ok ? root.c.text : root.c.urgent
+        font.pixelSize: 13
     }
 
-    component Tick: Row {
+    component Tick: IconText {
         id: tick
         property bool checked: false
-        property string text
         signal toggled()
-        spacing: 10
+        font.pixelSize: 12
         Rectangle {
             width: 20; height: 20; radius: 6
             color: tick.checked ? root.c.accent : "transparent"
             border.width: 2; border.color: tick.checked ? root.c.accent : root.c.muted
             Txt { anchors.centerIn: parent; visible: tick.checked; text: "󰄬"; color: root.c.base; font.pixelSize: 12 }
-            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: tick.toggled() }
         }
-        Txt { width: tick.width - 30; wrapMode: Text.Wrap; text: tick.text; font.pixelSize: 12
-              MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: tick.toggled() } }
+        MouseArea { parent: tick; anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: tick.toggled() }
     }
 
     component Field: Rectangle {
@@ -1240,6 +1323,7 @@ ShellRoot {
         MouseArea {
             anchors.fill: parent
             cursorShape: Qt.PointingHandCursor
+            preventStealing: true   // (the page would scroll instead)
             function set(mx) { sl.moved(Math.round(sl.from + Math.max(0, Math.min(1, mx / sl.width)) * (sl.to - sl.from))) }
             onPressed: m => set(m.x)
             onPositionChanged: m => set(m.x)
